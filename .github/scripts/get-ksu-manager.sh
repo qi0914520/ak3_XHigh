@@ -13,7 +13,7 @@ set -e
 VARIANT="${KSU_VARIANT:-}"
 
 # SukiSU-Nova 的官方源码仓库在 git.nya.shirkneko.top:20003/shirkneko/SukiSU（2026-12-17 起），
-# 发行物 APK（正式版与滚动 manager-ci）统一发布在 codeberg.org/zako_nya/SukiSU。
+# 发行物 APK（正式版与滚动 manager-ci）已随上游迁回该 Forgejo 仓库。
 case "$VARIANT" in
   "SukiSU-Nova")
     REPO="shirkneko/SukiSU";           EXPECTED_BRANCH="main"
@@ -230,12 +230,12 @@ if [ "$VARIANT" == "FinaSU" ] && [ "${PIN_MODE:-pin}" != "head" ]; then
   exit 0
 fi
 
-# ---------- SukiSU-Nova 最新通道：Codeberg 的 manager-ci Release ----------
-# 源码仓库在 git.nya.shirkneko.top:20003/shirkneko/SukiSU，APK 发行物统一托管在
-# codeberg.org/zako_nya/SukiSU：manager-ci 为滚动 Release，body 里记录构建提交与分支。
+# ---------- SukiSU-Nova 最新通道：Forgejo 的 manager-ci Release ----------
+# 源码与 APK 发行物统一托管在 git.nya.shirkneko.top:20003/shirkneko/SukiSU：
+# manager-ci 为滚动 Release，body 里记录构建提交与分支。
 # 正式版没有 APK 或下载失败时也会走到这里，按 manager-ci 的构建提交锁定内核。
 if [ "$VARIANT" = "SukiSU-Nova" ] && [ "${PIN_MODE:-pin}" = "head" ]; then
-  CB_API="https://codeberg.org/api/v1/repos/zako_nya/SukiSU"
+  CB_API="$API_BASE"
   CB_REL=$(curl -s --fail --max-time 30 "$CB_API/releases/tags/manager-ci" 2>/dev/null || true)
   if [ -n "$CB_REL" ]; then
     CB_ASSET=$(printf '%s' "$CB_REL" | jq -r '
@@ -248,7 +248,7 @@ if [ "$VARIANT" = "SukiSU-Nova" ] && [ "${PIN_MODE:-pin}" = "head" ]; then
         | if . then [ .name, (.browser_download_url // "") ] | @tsv else empty end' 2>/dev/null || true)
     if [ -n "$CB_ASSET" ]; then
       IFS=$'\t' read -r CB_NAME CB_URL <<< "$CB_ASSET"
-      echo "从 Codeberg 下载测试版管理器: $CB_NAME"
+      echo "从 Forgejo 下载测试版管理器: $CB_NAME"
       rm -rf manager-artifacts
       mkdir -p manager-artifacts
       CB_APK="manager-artifacts/$(basename "$CB_NAME")"
@@ -276,23 +276,23 @@ if [ "$VARIANT" = "SukiSU-Nova" ] && [ "${PIN_MODE:-pin}" = "head" ]; then
             PIN_SHA=$(git -C KernelSU rev-parse "origin/${EXPECTED_BRANCH}^{commit}" 2>/dev/null || true)
           fi
           if [ -n "$PIN_SHA" ]; then
-            echo "最新通道：管理器 $MANAGER_VERSION 取自 Codeberg manager-ci，内核锁定提交 ${PIN_SHA:0:8}"
+            echo "最新通道：管理器 $MANAGER_VERSION 取自 Forgejo manager-ci，内核锁定提交 ${PIN_SHA:0:8}"
             echo "MANAGER_VERSION=$MANAGER_VERSION" >> $GITHUB_ENV
             echo "managerVer=$MANAGER_VERSION" >> $GITHUB_OUTPUT
             echo "ksuCommit=$PIN_SHA" >> $GITHUB_OUTPUT
             exit 0
           fi
         fi
-        echo "::error::Codeberg 管理器文件名无法解析版本（$(basename "$CB_NAME")）"
+        echo "::error::Forgejo 管理器文件名无法解析版本（$(basename "$CB_NAME")）"
       else
-        echo "::error::从 Codeberg 下载管理器失败（$CB_NAME）"
+        echo "::error::从 Forgejo 下载管理器失败（$CB_NAME）"
       fi
       rm -rf manager-artifacts
     else
-      echo "::error::Codeberg manager-ci Release 里没有可用 APK"
+      echo "::error::Forgejo manager-ci Release 里没有可用 APK"
     fi
   else
-    echo "::error::无法读取 Codeberg 的 manager-ci Release"
+    echo "::error::无法读取 Forgejo 的 manager-ci Release"
   fi
   echo "ksuCommit=" >> $GITHUB_OUTPUT
   exit 1

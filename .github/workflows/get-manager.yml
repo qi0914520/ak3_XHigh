@@ -266,14 +266,13 @@ jobs:
           esac
           echo "构建通道: $CHANNEL_RAW -> $CHANNEL_KIND (pin_mode=$PIN_MODE)"
 
-          # 上游仓库：SukiSU-Nova 源码在官方 Forgejo（git.nya.shirkneko.top:20003/shirkneko/SukiSU），
-          # 发行物 APK（正式版与滚动 manager-ci）统一托管在 codeberg.org/zako_nya/SukiSU
-          # （Forgejo 侧 Release 仅保留指向 Codeberg 的跳转链接，不附带 APK）。
+          # 上游仓库：SukiSU-Nova 源码与发行物 APK（正式版与滚动 manager-ci）
+          # 均托管在官方 Forgejo（git.nya.shirkneko.top:20003/shirkneko/SukiSU）。
           case "${{ inputs.kernelsu_variant }}" in
             "SukiSU-Nova")
               REPO="shirkneko/SukiSU"
-              PREF="universal"
-              API_BASE="https://codeberg.org/api/v1/repos/zako_nya/SukiSU"
+              PREF="arm64"
+              API_BASE="https://git.nya.shirkneko.top:20003/api/v1/repos/shirkneko/SukiSU"
               GIT_URL="https://git.nya.shirkneko.top:20003/shirkneko/SukiSU.git"
               AUTH_HEADER=""
               ;;
@@ -304,12 +303,12 @@ jobs:
           if [ "$CHANNEL_KIND" != "release" ]; then
             if [ "${{ inputs.kernelsu_variant }}" = "SukiSU-Nova" ]; then
               CB_CODE=$(curl -s -o /dev/null -w "%{http_code}" --max-time 20 \
-                "https://codeberg.org/api/v1/repos/zako_nya/SukiSU/releases/tags/manager-ci" 2>/dev/null || true)
+                "$API_BASE/releases/tags/manager-ci" 2>/dev/null || true)
               [ -n "$CB_CODE" ] || CB_CODE=000
               if [ "$CB_CODE" = "200" ]; then
-                echo "Codeberg manager-ci Release 可访问"
+                echo "Forgejo manager-ci Release 可访问"
               else
-                echo "::warning title=最新通道回退::Codeberg manager-ci Release 返回 HTTP $CB_CODE，本次改用正式版 Release"
+                echo "::warning title=最新通道回退::Forgejo manager-ci Release 返回 HTTP $CB_CODE，本次改用正式版 Release"
                 CHANNEL_KIND="release"; PIN_MODE="pin"
                 echo "CHANNEL_KIND=$CHANNEL_KIND" >> "$GITHUB_ENV"
                 echo "PIN_MODE=$PIN_MODE" >> "$GITHUB_ENV"
@@ -339,14 +338,12 @@ jobs:
 
           # 选择规则：
           #   1) 跳过草稿与滚动发布标签（manager-ci / nightly / latest 等，其内容始终是最新 CI 产物）
-          #   2) APK 排除 debug / spoofed；SukiSU-Nova 的发行物在 Codeberg，正式版不带 APK 时走最新通道，
-          #      发行物在 Codeberg、正式版通常不带 APK，这类 Release 也必须保留，否则会把旧的有附件 Release 当成最新正式版
+          #   2) APK 排除 debug / spoofed；正式版没有 APK 时再走最新通道
           #   3) 只接受正式版（prerelease=false）：rc / beta 等预发布属于"最新"范畴，正式通道不取
-          #   4) ABI 偏好：BakaSU 取 arm64-v8a，其余优先 universal
+          #   4) ABI 偏好：SukiSU-Nova / BakaSU 优先 arm64-v8a，其余优先 universal
           PICK=""
           if [ -n "$REL_JSON" ]; then
             ALLOW_EMPTY_APK=false
-            [ "${{ inputs.kernelsu_variant }}" = "SukiSU-Nova" ] && ALLOW_EMPTY_APK=true
             PICK=$(printf '%s' "$REL_JSON" | jq -r --arg pref "$PREF" --argjson allow_empty "$ALLOW_EMPTY_APK" '
               [ .[] | select(.draft == false) ]
               | map(. + { _ts: (.published_at // .created_at // "") })
@@ -374,10 +371,10 @@ jobs:
           fi
 
           if [ -z "$PICK" ]; then
-            # SukiSU-Nova 上游正式版不带 APK、发行物只有 Codeberg 的 manager-ci 滚动 Release，
-            # 直接切到最新通道，由 get-ksu-manager.sh 从 Codeberg 取包并按构建提交锁定内核。
+            # SukiSU-Nova 正式版没有附 APK 时，直接切到最新通道，
+            # 由 get-ksu-manager.sh 从 Forgejo manager-ci 取包并按构建提交锁定内核。
             if [ "${{ inputs.kernelsu_variant }}" = "SukiSU-Nova" ]; then
-              echo "::notice::SukiSU-Nova 走最新通道（Codeberg manager-ci）"
+              echo "::notice::SukiSU-Nova 走最新通道（Forgejo manager-ci）"
               CHANNEL_KIND="latest"
               PIN_MODE="head"
               {
