@@ -347,7 +347,7 @@ jobs:
             if ! grep -q 'source "drivers/kernelsu/Kconfig"' "$DRIVER_DIR/Kconfig"; then
               sed -i "/endmenu/i source \"drivers/kernelsu/Kconfig\"" "$DRIVER_DIR/Kconfig"
             fi
-            # 注入 FinaSU 官方管理器签名证书到第二信任槽，再固定版本品牌名
+            # 注入 FinaSU 官方管理器签名证书到第二信任槽
             KSU_CERT_SIZE="$KSU_PIN_CERT_SIZE" KSU_CERT_HASH="$KSU_PIN_CERT_HASH" \
               GH_TOKEN="${{ github.token }}" \
               bash "$GITHUB_WORKSPACE/scripts/finasu_compat/inject_cert.sh" KernelSU/kernel/Kbuild
@@ -355,7 +355,6 @@ jobs:
           elif [[ ${{ github.event.inputs.ksu_type }} == "bakasu" ]]; then
             echo "正在配置BakaSU..."
             curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/refs/heads/main/kernel/setup.sh" | bash -s main
-            echo 'CONFIG_KSU_FULL_NAME_FORMAT="%TAG_NAME%-%COMMIT_SHA%@xuyi"' >> ./common/arch/arm64/configs/gki_defconfig
             cd ./KernelSU
             # 对齐 get-manager 选定的提交：正式通道为 Release 标签提交，最新通道为管理器构建提交；
             # Kbuild 以 30700 + git 提交数计算版本，与管理器 versionCode 同源同值
@@ -370,6 +369,8 @@ jobs:
             # 与 BakaSU 内核侧版本号算法一致：30000 + 提交数 + 700
             KSU_VERSION=$(expr $(git rev-list --count HEAD) + 30700)
             echo "KSUVER=$KSU_VERSION" >> $GITHUB_ENV
+            cd ..
+            bash "$GITHUB_WORKSPACE/scripts/ksu_post_setup.sh" KernelSU bakasu
           elif [[ ${{ github.event.inputs.ksu_type }} == "sukisu-nova" ]]; then
             echo "正在配置SukiSU-Nova..."
             # 版本号由 .github/scripts/ksu-version.sh 按上游公式求值；本工作流只稀疏检出
@@ -428,7 +429,6 @@ jobs:
             KSU_VERSION=$(bash "$KSU_VERSION_SCRIPT" . "$KSU_VERSION_REF" "$KSU_VERSION_FILE" 2>/dev/null || echo "未知")
             echo "KSUVER=$KSU_VERSION" >> $GITHUB_ENV
             cd ..
-            # 内核完整版本的 @<branch> 固定为品牌名（CI 检出非 main 分支时管理器显示 @xuyi）
             bash "$GITHUB_WORKSPACE/scripts/ksu_post_setup.sh" KernelSU sukisu-nova
           else
             echo "已选择无内置KernelSU模式，跳过KernelSU配置..."
@@ -474,7 +474,7 @@ jobs:
           cd kernel_workspace
           # builtin 与官方 main 的 UAPI 需对齐，否则管理器首页会提示"需要更新内核"
           bash "$GITHUB_WORKSPACE/scripts/ksu_uapi_sync/sync_uapi.sh" KernelSU
-          # builtin 的 seccomp 过滤模式改造
+          # builtin 的 seccomp 过滤模式与 selinux_hide 现有系统域误隐藏修复
           bash "$GITHUB_WORKSPACE/scripts/sukisu_nova_compat/apply.sh" KernelSU
 
       - name: 应用 KernelSU & SUSFS 补丁
@@ -529,7 +529,22 @@ jobs:
           else
             echo "已选择无内置KernelSU模式，跳过susfs配置..."
           fi
-          
+
+      - name: 应用 Unicode 零宽绕过修复
+        if: inputs.susfs_enable
+        run: |
+          cd kernel_workspace/common
+          if ! grep -q 'ignore_init' fs/unicode/mkutf8data.c; then
+            echo "fs/unicode 已包含零宽绕过修复，跳过"
+          else
+            patch -p1 --forward < "$GITHUB_WORKSPACE/other_patch/unicode_bypass_fix_6.1+.patch"
+            if grep -q 'ignore_init' fs/unicode/mkutf8data.c; then
+              echo "::error::Unicode 零宽绕过修复应用后校验失败（mkutf8data.c 仍含 ignore_init）"
+              exit 1
+            fi
+            echo "已应用 Unicode 零宽绕过修复（fs/unicode）"
+          fi
+
       - name: 应用lz4 1.10.0 & zstd 1.5.7补丁
         if: inputs.lz4_enable
         run: |
@@ -981,16 +996,17 @@ jobs:
           git clone https://github.com/cctv18/AnyKernel3 --depth=1
           rm -rf ./AnyKernel3/.git
           cd AnyKernel3
-          # 刷入时显示的构建者信息统一为 xuyi（上游模板默认打印 Coolapk@cctv18）
-          sed -i '/内核构建者/d' anykernel.sh
-          sed -i '/^\. tools\/ak3-core\.sh$/a ui_print "内核构建者:coolapk@xuyi"' anykernel.sh
-          grep -q 'ui_print "内核构建者:coolapk@xuyi"' anykernel.sh \
-            || { echo "::error::anykernel.sh 构建者信息写入失败"; exit 1; }
+          bash "$GITHUB_WORKSPACE/scripts/ksu_post_setup.sh" --finalize anykernel.sh
           cp ../common/out/arch/arm64/boot/Image ./Image
           if [[ ! -f ./Image ]]; then
             echo "未找到内核镜像文件，构建可能出错"
             exit 1
           fi
+          PKG_CHECK_ARGS=(./Image ./anykernel.sh --check-manifest)
+          if [[ "${{ github.event.inputs.ksu_type }}" != "none" ]]; then
+            PKG_CHECK_ARGS+=(--with-ksu)
+          fi
+          python3 "$GITHUB_WORKSPACE/scripts/ak3_pkg_check.py" "${PKG_CHECK_ARGS[@]}"
           if [[ "${{ github.event.inputs.lz4kd_enable }}" == "true" ]]; then
             cp "$GITHUB_WORKSPACE/zram.zip" ./zram.zip
           fi
