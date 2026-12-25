@@ -23,7 +23,7 @@ on:
   workflow_dispatch:
     inputs:
       ksu_type:
-        description: '内置KernelSU(SukiSU-Nova/FinaSU/BakaSU/无内置KSU,默认FinaSU)'
+        description: '内置 KernelSU（默认 FinaSU，原版 kernelsu 和 ksunext 自动跳过 KPM）'
         required: true
         type: choice
         default: 'finasu'
@@ -31,7 +31,8 @@ on:
           - 'finasu'
           - 'bakasu'
           - 'sukisu-nova'
-          - 'none'
+          - 'kernelsu'
+          - 'ksunext'
       build_channel:
         description: '构建通道（正式=官方 Release 发行版，最新=上游最新提交）'
         required: false
@@ -78,17 +79,12 @@ on:
         type: boolean
         default: 'false'
       use_nomount:
-        description: '启用 NoMount挂载元模块(需内置KernelSU; 无内置KSU时自动跳过)'
+        description: '启用 NoMount 挂载元模块'
         required: true
         type: boolean
         default: 'false'
       ccache_update:
-        description: '启用 更新ccache缓存(将本次编译生成的ccache缓存覆盖至仓库缓存，在更改编译配置、源码或需要刷新缓存时开启)'
-        required: true
-        type: boolean
-        default: 'false'
-      ccache_debug:
-        description: '启用 上传Ccache调试日志(用于调试, 无需要不必开启)'
+        description: '启用 更新ccache缓存(构建成功后保存新版ccache缓存，在更改编译配置、源码或需要刷新缓存时开启)'
         required: true
         type: boolean
         default: 'false'
@@ -105,8 +101,6 @@ on:
 
 jobs:
   get-ksu-manager:
-    # ksu_type=none 时无管理器可拉取；构建作业照常运行，各变体跟随分支 HEAD
-    if: ${{ inputs.ksu_type != 'none' }}
     # get-manager 声明了 contents: write / actions: read，调用方必须显式授予更高或同等权限，
     # 否则派发阶段直接 startup_failure（默认令牌为 contents: read / actions: none）
     permissions:
@@ -115,7 +109,7 @@ jobs:
     uses: ./.github/workflows/get-manager.yml
     secrets: inherit
     with:
-      kernelsu_variant: ${{ inputs.ksu_type == 'finasu' && 'FinaSU' || inputs.ksu_type == 'bakasu' && 'BakaSU' || 'SukiSU-Nova' }}
+      kernelsu_variant: ${{ inputs.ksu_type == 'finasu' && 'FinaSU' || inputs.ksu_type == 'bakasu' && 'BakaSU' || inputs.ksu_type == 'kernelsu' && 'KernelSU' || inputs.ksu_type == 'ksunext' && 'KernelSU-Next' || 'SukiSU-Nova' }}
       build_channel: ${{ inputs.build_channel }}
       kernel_version: ${{ inputs.kernel_version }}
       # 本工作流选项集与通用内核/6.12 快速构建都不同，构建总结按 mi15 档案渲染（只列真实选项）；
@@ -128,15 +122,16 @@ jobs:
       bbr_mode: ${{ inputs.bbr_enable }}
       use_nomount: ${{ inputs.use_nomount }}
       ccache_update: ${{ inputs.ccache_update }}
-      ccache_debug: ${{ inputs.ccache_debug }}
       kernel_suffix: ${{ inputs.kernel_suffix }}
       build_time: ${{ inputs.build_time || '' }}
 
   build:
     needs: get-ksu-manager
-    # 管理器作业被跳过或失败时不阻塞构建；ksuCommit 为空时跟随各变体分支 HEAD
+    # 管理器作业失败时仍继续构建，ksuCommit 为空时跟随各变体分支 HEAD
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
+    env:
+      ENABLE_SUSFS: ${{ inputs.susfs_enable }}
     permissions:
       actions: write
       contents: read
@@ -292,26 +287,17 @@ jobs:
           echo "CCACHE_REAL_KEY=${{ env.CCACHE_KEY }}-Neverask" >> $GITHUB_ENV
 
       - name: 载入当前版本内核的 ccache缓存
-        uses: actions/cache@v5
+        uses: actions/cache/restore@v5
         id: ccache-restore
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ${{ env.CCACHE_REAL_KEY }}-${{ runner.os }}-${{ github.ref_name }}
+          # 每次刷新使用独立键，优先恢复本分支最新缓存，兼容旧的固定键。
+          key: ${{ env.CCACHE_REAL_KEY }}-${{ runner.os }}-${{ github.ref_name }}-run-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
+            ${{ env.CCACHE_REAL_KEY }}-${{ runner.os }}-${{ github.ref_name }}-run-
+            ${{ env.CCACHE_REAL_KEY }}-${{ runner.os }}-${{ github.ref_name }}
             ${{ env.CCACHE_REAL_KEY }}-${{ runner.os }}-
             ${{ env.CCACHE_REAL_KEY }}-
-
-      - name: 清除旧 ccache 缓存
-        if: inputs.ccache_update
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          echo "正在清除仓库中的旧 ccache 缓存..."
-          if gh cache delete ${{ env.CCACHE_REAL_KEY }}-${{ runner.os }}-${{ github.ref_name }} -R ${{ github.repository }}; then
-            echo "成功删除旧的 ccache 缓存！"
-          else
-            echo "旧缓存不存在或已被清理！"
-          fi
 
       - name: 初始化并配置ccache
         run: |
@@ -327,7 +313,7 @@ jobs:
           ccache -o compression=true
           echo "ccache初始状态:"
           ccache -s
-          if [ "${{ steps.ccache-restore.outputs.cache-hit }}" == 'true' ]; then
+          if [ "${{ steps.ccache-restore.outputs.cache-matched-key != '' }}" == 'true' ]; then
             echo "ccache缓存命中详情:"
             ccache -sv
           fi
@@ -347,12 +333,18 @@ jobs:
 
       - name: 添加KernelSU
         env:
+          KSU_TYPE: ${{ inputs.ksu_type }}
           KSU_PIN: ${{ needs.get-ksu-manager.outputs.ksuCommit }}
           KSU_PIN_CERT_SIZE: ${{ needs.get-ksu-manager.outputs.managerCertSize }}
           KSU_PIN_CERT_HASH: ${{ needs.get-ksu-manager.outputs.managerCertHash }}
         run: |
           cd kernel_workspace
-          if [[ ${{ github.event.inputs.ksu_type }} == "finasu" ]]; then
+          if [[ "$KSU_TYPE" == "kernelsu" || "$KSU_TYPE" == "ksunext" ]]; then
+            KSU_TYPENAME=KernelSU
+            if [[ "$KSU_TYPE" == "ksunext" ]]; then KSU_TYPENAME=KernelSU-Next; fi
+            bash "$GITHUB_WORKSPACE/scripts/ksu_upstream.sh" "$KSU_TYPENAME" "$KSU_PIN"
+          elif [[ "$KSU_TYPE" == "finasu" ]]; then
+            KSU_TYPENAME="FinaSU"
             echo "正在配置FinaSU..."
             # 目录可能来自上一轮残留或旧缓存，clone 前先清掉
             rm -rf KernelSU
@@ -383,7 +375,8 @@ jobs:
               GH_TOKEN="${{ github.token }}" \
               bash "$GITHUB_WORKSPACE/scripts/finasu_compat/inject_cert.sh" KernelSU/kernel/Kbuild
             bash "$GITHUB_WORKSPACE/scripts/ksu_post_setup.sh" KernelSU finasu
-          elif [[ ${{ github.event.inputs.ksu_type }} == "bakasu" ]]; then
+          elif [[ "$KSU_TYPE" == "bakasu" ]]; then
+            KSU_TYPENAME="BakaSU"
             echo "正在配置BakaSU..."
             curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/refs/heads/main/kernel/setup.sh" | bash -s main
             cd ./KernelSU
@@ -400,14 +393,15 @@ jobs:
             echo "KSUVER=$KSU_VERSION" >> $GITHUB_ENV
             cd ..
             bash "$GITHUB_WORKSPACE/scripts/ksu_post_setup.sh" KernelSU bakasu
-          elif [[ ${{ github.event.inputs.ksu_type }} == "sukisu-nova" ]]; then
+          elif [[ "$KSU_TYPE" == "sukisu-nova" ]]; then
+            KSU_TYPENAME="SukiSU-Nova"
             echo "正在配置SukiSU-Nova..."
             # 版本号由 .github/scripts/ksu-version.sh 按上游公式求值；本工作流只稀疏检出
             # scripts/ 与 .github/scripts/，脚本缺失时会静默降级成「未知」产物名，这里先卡住
             KSU_VERSION_SCRIPT="$GITHUB_WORKSPACE/.github/scripts/ksu-version.sh"
             [ -f "$KSU_VERSION_SCRIPT" ] || { echo "::error::缺少 $KSU_VERSION_SCRIPT（检出时未包含 .github/scripts）"; exit 1; }
             # 开启 SUSFS 时用 builtin 分支（内建 SUSFS 支持与 Inline hook），关闭时用 main
-            if [[ "${{ github.event.inputs.susfs_enable }}" == "true" ]]; then
+            if [[ "${{ env.ENABLE_SUSFS }}" == "true" ]]; then
               SUKISU_NOVA_BRANCH=builtin
             else
               SUKISU_NOVA_BRANCH=main
@@ -460,8 +454,10 @@ jobs:
             cd ..
             bash "$GITHUB_WORKSPACE/scripts/ksu_post_setup.sh" KernelSU sukisu-nova
           else
-            echo "已选择无内置KernelSU模式，跳过KernelSU配置..."
+            echo "::error::不支持的内置 KernelSU 类型"
+            exit 1
           fi
+          echo "KSU_TYPENAME=$KSU_TYPENAME" >> "$GITHUB_ENV"
 
       - name: 保存 KernelSU 仓库缓存
         if: inputs.ksu_type == 'sukisu-nova'
@@ -473,19 +469,10 @@ jobs:
       - name: 计算 AnyKernel3 命名版本
         run: |
           # 包名与管理器对齐：KSUVER 是「添加KernelSU」按管理器提交算出的版本，
-          # 取不到版本（如 none）时退回 <变体>_kernel，避免名称出现空版本段
-          if [[ ${{ github.event.inputs.ksu_type }} == "finasu" ]]; then
-            KSU_TYPENAME="FinaSU"
-          elif [[ ${{ github.event.inputs.ksu_type }} == "bakasu" ]]; then
-            KSU_TYPENAME="BakaSU"
-          elif [[ ${{ github.event.inputs.ksu_type }} == "sukisu-nova" ]]; then
-            KSU_TYPENAME="SukiSU-Nova"
-          else
-            KSU_TYPENAME="none"
-          fi
+          # 取不到版本时退回 <变体>_kernel，避免名称出现空版本段
           CONFIG="${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}.${SUB_VERSION%_gki}"
-          # 启用 NoMount 且有内置 KSU 时，包名在内核版本后追加 NoMount 标记
-          if [[ "${{ inputs.use_nomount }}" == "true" && "${{ inputs.ksu_type }}" != "none" ]]; then
+          # 启用 NoMount 时，包名在内核版本后追加 NoMount 标记
+          if [[ "${{ inputs.use_nomount }}" == "true" ]]; then
             CONFIG="${CONFIG}NoMount"
           fi
           if [[ -n "${KSUVER:-}" ]]; then
@@ -493,7 +480,6 @@ jobs:
           else
             AK3_NAME="${KSU_TYPENAME}_kernel-${CONFIG}"
           fi
-          echo "KSU_TYPENAME=$KSU_TYPENAME" >> $GITHUB_ENV
           echo "AK3_NAME=$AK3_NAME" >> $GITHUB_ENV
           echo "AnyKernel3 命名: $AK3_NAME"
 
@@ -507,31 +493,25 @@ jobs:
           bash "$GITHUB_WORKSPACE/scripts/sukisu_nova_compat/apply.sh" KernelSU
 
       - name: 应用 KernelSU & SUSFS 补丁
-        if: inputs.susfs_enable
+        if: env.ENABLE_SUSFS == 'true'
         run: |
           cd kernel_workspace
-          if [[ ${{ github.event.inputs.ksu_type }} != "none" ]]; then
-            # 与主 6.6 管线（其他机型）同源：统一 susfs4ksu gki-android15-6.6 + susfs_fixes，
-            # 内核侧主补丁和版本适配全部交给该脚本（按版本/内容检测，6.6 不适用的修复自动跳过）
-            if [[ "${{ github.event.inputs.ksu_type }}" == "finasu" ]]; then
-              KSU_VARIANT_NAME=FinaSU
-            elif [[ "${{ github.event.inputs.ksu_type }}" == "bakasu" ]]; then
-              KSU_VARIANT_NAME=BakaSU
-            else
-              KSU_VARIANT_NAME=SukiSU-Nova
-            fi
-            echo "正在添加susfs补丁（${KSU_VARIANT_NAME}: susfs4ksu gki-${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}）..."
-            git clone --depth=1 https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu -b gki-${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}
-            KERNEL_ROOT="$(pwd)" SUSFS4KSU="$(pwd)/susfs4ksu" \
-              ANDROID_VERSION="${{ env.ANDROID_VERSION }}" KERNEL_VERSION="${{ env.KERNEL_VERSION }}" \
-              KSU_VARIANT="$KSU_VARIANT_NAME" OS_PATCH_LEVEL= SUB_LEVEL="${SUB_VERSION%%_*}" \
-              bash "$GITHUB_WORKSPACE/scripts/susfs_fixes/apply.sh"
-          else
-            echo "已选择无内置KernelSU模式，跳过susfs配置..."
-          fi
+          # 与主 6.6 管线（其他机型）同源：统一 susfs4ksu gki-android15-6.6 + susfs_fixes，
+          # 内核侧主补丁和版本适配全部交给该脚本（按版本/内容检测，6.6 不适用的修复自动跳过）
+          echo "正在添加susfs补丁（${KSU_TYPENAME}: susfs4ksu gki-${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}）..."
+          bash "$GITHUB_WORKSPACE/scripts/susfs_fixes/clone_fast.sh" "$KSU_TYPENAME" "gki-${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}"
+          KERNEL_ROOT="$(pwd)" SUSFS4KSU="$(pwd)/susfs4ksu" \
+            ANDROID_VERSION="${{ env.ANDROID_VERSION }}" KERNEL_VERSION="${{ env.KERNEL_VERSION }}" \
+            KSU_VARIANT="$KSU_TYPENAME" OS_PATCH_LEVEL= SUB_LEVEL="${SUB_VERSION%%_*}" \
+            bash "$GITHUB_WORKSPACE/scripts/susfs_fixes/apply.sh"
+
+      - name: 禁用 FinaSU 独立 Path Hide
+        if: inputs.ksu_type == 'finasu'
+        working-directory: kernel_workspace
+        run: python3 "$GITHUB_WORKSPACE/scripts/finasu_compat/disable_path_hide.py"
 
       - name: 应用 Unicode 零宽绕过修复
-        if: inputs.susfs_enable
+        if: env.ENABLE_SUSFS == 'true'
         run: |
           cd kernel_workspace/common
           if ! grep -q 'ignore_init' fs/unicode/mkutf8data.c; then
@@ -546,7 +526,7 @@ jobs:
           fi
 
       - name: 添加SUSFS 配置项
-        if: inputs.susfs_enable
+        if: env.ENABLE_SUSFS == 'true'
         run: |
           cd kernel_workspace
           echo "CONFIG_KSU_SUSFS=y" >> ./common/arch/arm64/configs/gki_defconfig
@@ -569,13 +549,13 @@ jobs:
         run: |
           cd kernel_workspace
           echo "CONFIG_KSU=y" >> ./common/arch/arm64/configs/gki_defconfig
-          if [[ "${{ github.event.inputs.susfs_enable }}" == "false" ]]; then
+          if [[ "${{ env.ENABLE_SUSFS }}" == "false" ]]; then
             echo "CONFIG_KSU_SUSFS=n" >> ./common/arch/arm64/configs/gki_defconfig
           fi
           # FinaSU + SUSFS：Inline 后端由 FinaSU 自带的直调点检查脚本判定（与主 6.6 管线一致）；
           # 检查不通过走默认 Tracepoint，编译仍失败时由编译步骤删配置回退重编
           FINASU_INLINE=0
-          if [[ "${{ github.event.inputs.ksu_type }}" == "finasu" && "${{ github.event.inputs.susfs_enable }}" == "true" ]]; then
+          if [[ "${{ github.event.inputs.ksu_type }}" == "finasu" && "${{ env.ENABLE_SUSFS }}" == "true" ]]; then
             chmod +x ./KernelSU/kernel/tools/check_susfs_inline.sh 2>/dev/null || true
             if grep -q '^config KSU_HOOK_SUSFS_INLINE' ./KernelSU/kernel/Kconfig 2>/dev/null \
               && bash ./KernelSU/kernel/tools/check_susfs_inline.sh common >/dev/null 2>&1; then
@@ -594,7 +574,7 @@ jobs:
           # default y，但上游改默认或换分支都会掉回默认值，这里显式打开）。
           # 前置校验：Kconfig 有该选项，且 fs/exec.c 里确实有 SUSFS 直调点
           # （ksu_handle_execveat），缺调用点时保持默认后端，避免编不过。
-          if [[ "${{ github.event.inputs.ksu_type }}" == "sukisu-nova" && "${{ github.event.inputs.susfs_enable }}" == "true" ]]; then
+          if [[ "${{ github.event.inputs.ksu_type }}" == "sukisu-nova" && "${{ env.ENABLE_SUSFS }}" == "true" ]]; then
             if grep -q '^config KSU_SUSFS_INLINE_HOOK' ./KernelSU/kernel/Kconfig 2>/dev/null \
               && grep -q 'ksu_handle_execveat' ./common/fs/exec.c 2>/dev/null; then
               sed -i '/^CONFIG_KSU_SUSFS_INLINE_HOOK=/d' ./common/arch/arm64/configs/gki_defconfig
@@ -629,8 +609,7 @@ jobs:
           # （此前写成 =n 正是 6.6.118 首次构建失败的原因）
 
       - name: 集成 NoMount 挂载元模块
-        # 无内置 KernelSU 时元模块没有作用对象，开关打开也一并跳过
-        if: inputs.use_nomount && inputs.ksu_type != 'none'
+        if: inputs.use_nomount
         run: |
           KERNEL_ROOT="$GITHUB_WORKSPACE/kernel_workspace" \
           DEFCONFIG="$GITHUB_WORKSPACE/kernel_workspace/common/arch/arm64/configs/gki_defconfig" \
@@ -796,7 +775,6 @@ jobs:
           echo "LLD版本: $LLD_VERSION"
           pahole_version=$(pahole --version 2>/dev/null | head -n1); [ -z "$pahole_version" ] && echo "pahole版本：未安装" || echo "pahole版本：$pahole_version"
 
-          export CCACHE_LOGFILE="${{ github.workspace }}/kernel_workspace/ccache.log"
           export CCACHE_COMPILERCHECK="none"
           export CCACHE_BASEDIR="${{ github.workspace }}"
           export CCACHE_NOHASHDIR="true"
@@ -875,25 +853,22 @@ jobs:
           fi
           export CC="$(pwd)/cc-wrapper" && export LD="$(pwd)/ld-wrapper"
           # O=out 嵌套在源码树内时 srctree 为 ..，FinaSU 由 $(srctree)/$(src) 推导出的驱动路径会多一层 ..，这里显式传入绝对路径
-          KSU_KERNEL_DIR_ARG=""
-          if [[ "${{ github.event.inputs.ksu_type }}" != "none" ]]; then
-            KSU_KERNEL_DIR_ARG="KSU_KERNEL_DIR=$(pwd)/../KernelSU/kernel"
-            echo "KSU_KERNEL_DIR=$(pwd)/../KernelSU/kernel"
-          fi
+          KSU_KERNEL_DIR_ARG="KSU_KERNEL_DIR=$(pwd)/../KernelSU/kernel"
+          echo "$KSU_KERNEL_DIR_ARG"
           KERNEL_RELEASE_ARG=""
           if [[ "${{ inputs.kernel_version }}" == '6.6.144' ]]; then
             # 6.6.144 的 uname 是完整自定义字符串，直接覆盖 make 的 KERNELRELEASE，避免再自动拼上 6.6.144 前缀
             KERNEL_RELEASE_ARG="KERNELRELEASE=${KERNEL_UNAME}"
             echo "完整 uname（KERNELRELEASE）：${KERNEL_UNAME}"
           fi
-          if ! make -j$(nproc --all) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC="$(pwd)/cc-wrapper" LD="$(pwd)/ld-wrapper" OBJCOPY="llvm-objcopy" O=out $KSU_KERNEL_DIR_ARG $KERNEL_RELEASE_ARG Image; then
+          if ! make -j$(nproc --all) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC="$(pwd)/cc-wrapper" LD="$(pwd)/ld-wrapper" OBJCOPY="llvm-objcopy" O=out "$KSU_KERNEL_DIR_ARG" $KERNEL_RELEASE_ARG Image; then
             # FinaSU SUSFS Inline 若编译失败，删掉该配置后回退默认 Tracepoint 后端重新编译
             if grep -qx 'CONFIG_KSU_HOOK_SUSFS_INLINE=y' ./arch/arm64/configs/gki_defconfig \
               || grep -qx 'CONFIG_KSU_SUSFS_INLINE_HOOK=y' ./arch/arm64/configs/gki_defconfig; then
               echo "::warning title=SUSFS Inline 编译失败::回退到默认 Tracepoint 后端重新编译"
               sed -i '/^CONFIG_KSU_HOOK_SUSFS_INLINE=y$/d;/^CONFIG_KSU_SUSFS_INLINE_HOOK=y$/d' ./arch/arm64/configs/gki_defconfig
               make -j$(nproc --all) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC="clang" LD="ld.lld" OBJCOPY="llvm-objcopy" O=out gki_defconfig
-              make -j$(nproc --all) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC="$(pwd)/cc-wrapper" LD="$(pwd)/ld-wrapper" OBJCOPY="llvm-objcopy" O=out $KSU_KERNEL_DIR_ARG $KERNEL_RELEASE_ARG Image
+              make -j$(nproc --all) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC="$(pwd)/cc-wrapper" LD="$(pwd)/ld-wrapper" OBJCOPY="llvm-objcopy" O=out "$KSU_KERNEL_DIR_ARG" $KERNEL_RELEASE_ARG Image
               echo "已回退到默认 Tracepoint 后端完成编译"
             else
               exit 1
@@ -904,24 +879,10 @@ jobs:
           echo "--- 编译后环境时间: $(LD_PRELOAD=$PRELOAD_LIBS date) ---"
           LD_PRELOAD=$PRELOAD_LIBS stat ./Makefile
           echo "内核编译完成！"
-          if [[ "${{ github.event.inputs.ccache_debug }}" == "true" ]]; then
-            echo "正在打包ccache日志及调试信息..."
-            cd ..
-            cp ./common/out/vmlinux.symvers ./vmlinux.symvers
-            cp ./common/out/.config ./config
-            zip -r9 debug.zip ccache.log config vmlinux.symvers
-          fi
           echo "ccache状态："
           ccache -s
           echo "编译后空间:"
           df -h
-
-      - name: 保存新的 ccache 缓存
-        if: inputs.ccache_update || steps.ccache-restore.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v5
-        with:
-          path: ${{ env.CCACHE_DIR }}
-          key: ${{ env.CCACHE_REAL_KEY }}-${{ runner.os }}-${{ github.ref_name }}
 
       - name: 克隆 AnyKernel3 并打包
         run: |
@@ -1008,17 +969,14 @@ jobs:
               ui_print "KP-N module Not Found, skipping KP-N module installation..."
           fi
           EOF
+          sed -i "s/^kernel.string=.*/kernel.string=GKI Kernel ($KSU_TYPENAME${{ env.ENABLE_SUSFS == 'true' && ' + SUSFS' || '' }})/" anykernel.sh
           bash "$GITHUB_WORKSPACE/scripts/ksu_post_setup.sh" --finalize anykernel.sh
           cp ../common/out/arch/arm64/boot/Image ./Image
           if [[ ! -f ./Image ]]; then
             echo "未找到内核镜像文件，构建可能出错"
             exit 1
           fi
-          PKG_CHECK_ARGS=(./Image ./anykernel.sh --check-manifest)
-          if [[ "${{ github.event.inputs.ksu_type }}" != "none" ]]; then
-            PKG_CHECK_ARGS+=(--with-ksu)
-          fi
-          python3 "$GITHUB_WORKSPACE/scripts/ak3_pkg_check.py" "${PKG_CHECK_ARGS[@]}"
+          python3 "$GITHUB_WORKSPACE/scripts/ak3_pkg_check.py" ./Image ./anykernel.sh --check-manifest --with-ksu --susfs "$ENABLE_SUSFS" --config ../common/out/.config
           AK3_ZIP="${AK3_NAME}-AnyKernel3.zip"
           zip -r "../$AK3_ZIP" ./*
 
@@ -1042,20 +1000,13 @@ jobs:
           echo "Kernel build version: ${{ inputs.kernel_version }}" >> ./ak3.log
           echo "KSU Branch: ${KSU_TYPENAME}" >> ./ak3.log
           echo "KSU Ver: ${KSUVER}" >> ./ak3.log
-          echo "susfs: ${{ github.event.inputs.susfs_enable }}" >> ./ak3.log
-          echo "KPM: ${{ github.event.inputs.kpm_enable }}" >> ./ak3.log
+          echo "susfs: ${{ env.ENABLE_SUSFS }}" >> ./ak3.log
+          echo "KPM: ${{ inputs.kpm_enable && inputs.ksu_type == 'sukisu-nova' }}" >> ./ak3.log
           echo "IPset: ${{ github.event.inputs.better_net }}" >> ./ak3.log
           echo "BBR&Brutal: ${{ github.event.inputs.bbr_enable }}" >> ./ak3.log
           echo "BBG: ${{ github.event.inputs.baseband_guard }}" >> ./ak3.log
           echo "NoMount: ${{ inputs.use_nomount }}" >> ./ak3.log
           zip -z "../$AK3_ZIP" < ./ak3.log
-
-      - name: 上传 Ccache 调试日志
-        if: always() && inputs.ccache_debug
-        uses: actions/upload-artifact@v7
-        with:
-          path: ${{ github.workspace }}/kernel_workspace/debug.zip
-          archive: false
 
       - name: 上传 ZIP 工件
         uses: actions/upload-artifact@v7
@@ -1063,3 +1014,10 @@ jobs:
           name: ${{ env.AK3_NAME }}-AnyKernel3
           path: ${{ github.workspace }}/kernel_workspace/*-AnyKernel3.zip
           archive: false
+
+      - name: 保存新的 ccache 缓存
+        if: inputs.ccache_update || !startsWith(steps.ccache-restore.outputs.cache-matched-key, format('{0}-{1}-{2}-run-', env.CCACHE_REAL_KEY, runner.os, github.ref_name))
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ steps.ccache-restore.outputs.cache-primary-key }}
