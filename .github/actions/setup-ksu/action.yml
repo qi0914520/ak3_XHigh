@@ -1,0 +1,40 @@
+name: 准备 KernelSU 驱动
+description: 按管理器提交检出驱动，SukiSU-Nova 共用 Git 仓库缓存
+runs:
+  using: composite
+  steps:
+    # 仅 SukiSU-Nova 的检出脚本支持增量抓取。工作区的本地修改不进入缓存。
+    - name: 恢复 SukiSU-Nova 仓库
+      id: repo
+      if: env.KSU_TYPE == 'SukiSU-Nova'
+      uses: actions/cache/restore@v5
+      with:
+        path: kernel_workspace/KernelSU/.git
+        key: ksu-git-v1-${{ env.ENABLE_SUSFS }}-${{ github.run_id }}
+        restore-keys: |
+          ksu-git-v1-${{ env.ENABLE_SUSFS }}-
+          ksu-git-v1-
+
+    - name: 检出并配置驱动
+      id: setup
+      shell: bash
+      working-directory: kernel_workspace
+      env:
+        CERT_TOKEN: ${{ env.KSU_TYPE == 'FinaSU' && github.token || '' }}
+      run: |
+        bash "$GITHUB_WORKSPACE/scripts/ksu_setup.sh"
+        date=$(git -C KernelSU log -1 --date=format:'%Y-%m-%d %H:%M:%S %z' --format='%cd' || echo 未知)
+        echo "KSU_LATEST_COMMIT_DATE=$date" >> "$GITHUB_ENV"
+        if [[ ${KSU_TYPE,,} == sukisu-nova ]]; then
+          # 检出分支与管理器使用的 main 可能独立前进。
+          head=$(git -C KernelSU rev-parse HEAD)
+          main=$(git -C KernelSU rev-parse origin/main)
+          echo "key=ksu-git-v1-$ENABLE_SUSFS-$head-$main" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: 保存已更新的 SukiSU-Nova 仓库
+      if: steps.setup.outputs.key != '' && steps.setup.outputs.key != steps.repo.outputs.cache-matched-key
+      uses: actions/cache/save@v5
+      with:
+        path: kernel_workspace/KernelSU/.git
+        key: ${{ steps.setup.outputs.key }}

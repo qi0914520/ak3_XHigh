@@ -3,10 +3,7 @@
 # GKI KernelSU SUSFS
 
 **Automated GKI Kernel Builds | KernelSU / KernelSU-Next / SukiSU-Nova / BakaSU / FinaSU**
-
-[![Release](https://img.shields.io/github/v/release/LingLuo17/AnyKernel3?label=Release&style=flat-square&logo=github&logoColor=white&color=2ea44f)](https://github.com/LingLuo17/AnyKernel3/releases)
-[![Coolapk](https://img.shields.io/badge/Follow-Coolapk-3DDC84?style=flat-square&logo=android&logoColor=white)](http://www.coolapk.com/u/38407386)
-[<img src="https://img.shields.io/badge/Join-QQ%20Group-blue?style=flat-square&logo=github&logoColor=white">](https://qm.qq.com/q/PZIFvlcbqU)
+[<img src="https://img.shields.io/badge/Join-QQ%20Group-blue?style=flat-square&logo=github&logoColor=white">](https://qun.qq.com/universal-share/share?ac=1&authKey=%2FoItoojP9PIcyNCkC8TN9%2Fow2d6f4p1%2B89Cnm7G8PFYyAlosT1IILB4u4YrBuHIy&busi_data=eyJncm91cENvZGUiOiIxMTI2MjY3MTc4IiwidG9rZW4iOiJya1BNZmJJUVgwMjRIQ2hnR3k0ZjFiczBCRjV1azc0ejYyYlp6SENWSEc0ZG1qVnV5UXJPR0ZrSWU5RmMxUEJnIiwidWluIjoiMTc5NDIwNTcwNSJ9&data=8DpDvkfK65VZR5Ik1K7BbbhwsQr6T3z3ssHZesyqVY5XLJCLkgmXqZ9Z75U_VpiQHlZqD3La2OGWVlW5Uf95HQ&svctype=4&tempid=h5_group_info)
 [![SukiSU-Nova](https://img.shields.io/badge/SukiSU_Nova-Supported-5AA300?style=flat-square)](https://git.nya.shirkneko.top:20003/shirkneko/SukiSU)
 [![BakaSU](https://img.shields.io/badge/BakaSU-Supported-5AA300?style=flat-square)](https://bakasu.org/)
 [![FinaSU](https://img.shields.io/badge/FinaSU-Supported-5AA300?style=flat-square)](https://github.com/LyraVoid/FinaSU)

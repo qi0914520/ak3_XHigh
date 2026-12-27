@@ -335,12 +335,14 @@ jobs:
         with:
           name: AIO-REJ
           path: AIO-REJ.zip
+          compression-level: 0
           if-no-files-found: ignore
 
   # ==================== 收集编译失败日志 ====================
   # 按构建名称汇总所有失败日志，方便统一下载和定位问题
   collect-build-logs:
-    if: ${{ !cancelled() }}
+    # 只有编译失败才会生成独立构建日志。
+    if: ${{ !cancelled() && contains(needs.*.result, 'failure') }}
     runs-on: ubuntu-latest
     needs:
       - build-a12-5-10
@@ -388,6 +390,7 @@ jobs:
         with:
           name: AIO-BUILD-LOGS
           path: AIO-BUILD-LOGS.zip
+          compression-level: 0
           if-no-files-found: ignore
 
       - name: 删除独立编译失败日志
@@ -441,10 +444,12 @@ jobs:
       # ==================== 设置显示名称 ====================
       # 预计算各种显示名称，简化后续引用
       - name: 设置显示名称
+        env:
+          USE_KPM: ${{ inputs.use_kpm }}
         run: |
           # KSU 显示名称
           KSU_NAME="${{ inputs.kernelsu_variant }}"
-          echo "KSU_NAME=$KSU_NAME" >> $GITHUB_ENV
+          echo "KSU_NAME=$KSU_NAME" >> "$GITHUB_ENV"
 
           # 版本信息（内核侧已对齐官方上传构建时，实际内核 KSU 版本 = managerVer，
           # managerVer 为空（管理器拉取失败）时回退 ksuVer）
@@ -453,39 +458,39 @@ jobs:
             KSU_VER="${{ needs.get-manager.outputs.ksuVer }}"
           fi
           SUS_VER="${{ needs.get-manager.outputs.susVer }}"
-          echo "KSU_VER=$KSU_VER" >> $GITHUB_ENV
+          echo "KSU_VER=$KSU_VER" >> "$GITHUB_ENV"
           if [[ "${{ inputs.cancel_susfs }}" == true ]]; then
             SUS_VER="未启用"
           elif [[ -z "$SUS_VER" ]]; then
             SUS_VER="已启用（版本未知）"
           fi
-          echo "SUS_VER=$SUS_VER" >> $GITHUB_ENV
+          echo "SUS_VER=$SUS_VER" >> "$GITHUB_ENV"
 
           # 功能开关显示
-          echo "LZ4_STATUS=${{ inputs.use_zram && '开启' || '未开启' }}" >> $GITHUB_ENV
-          echo "BBG_STATUS=${{ inputs.use_bbg && '开启' || '未开启' }}" >> $GITHUB_ENV
-          echo "REKERNEL_STATUS=${{ inputs.use_rekernel && '开启' || '未开启' }}" >> $GITHUB_ENV
+          echo "LZ4_STATUS=${{ inputs.use_zram && '开启' || '未开启' }}" >> "$GITHUB_ENV"
+          echo "BBG_STATUS=${{ inputs.use_bbg && '开启' || '未开启' }}" >> "$GITHUB_ENV"
+          echo "REKERNEL_STATUS=${{ inputs.use_rekernel && '开启' || '未开启' }}" >> "$GITHUB_ENV"
           if [[ "$KSU_NAME" == KernelSU || "$KSU_NAME" == KernelSU-Next ]]; then
-            echo "KPM_STATUS=不适用" >> $GITHUB_ENV
-          elif [[ "${{ inputs.use_kpm }}" == enabled* ]]; then
-            echo "KPM_STATUS=开启（未修补）" >> $GITHUB_ENV
-          elif [[ "${{ inputs.use_kpm }}" == patched* ]]; then
-            echo "KPM_STATUS=开启（构建时修补）" >> $GITHUB_ENV
+            echo "KPM_STATUS=不适用" >> "$GITHUB_ENV"
+          elif [[ $USE_KPM == enabled* ]]; then
+            echo "KPM_STATUS=开启（未修补）" >> "$GITHUB_ENV"
+          elif [[ $USE_KPM == patched* ]]; then
+            echo "KPM_STATUS=开启（构建时修补）" >> "$GITHUB_ENV"
           else
-            echo "KPM_STATUS=未开启" >> $GITHUB_ENV
+            echo "KPM_STATUS=未开启" >> "$GITHUB_ENV"
           fi
 
           # Droidspaces 容器支持（含 NTSync）
           if [ "${{ inputs.droidspaces }}" = "off" ]; then
-            echo "DROIDSPACES_STATUS=未开启" >> $GITHUB_ENV
+            echo "DROIDSPACES_STATUS=未开启" >> "$GITHUB_ENV"
           elif [ "${{ inputs.droidspaces_ntsync }}" = "true" ]; then
-            echo "DROIDSPACES_STATUS=开启（NTSync）" >> $GITHUB_ENV
+            echo "DROIDSPACES_STATUS=开启（NTSync）" >> "$GITHUB_ENV"
           else
-            echo "DROIDSPACES_STATUS=开启" >> $GITHUB_ENV
+            echo "DROIDSPACES_STATUS=开启" >> "$GITHUB_ENV"
           fi
 
           # 网络增强 (BBRv3 / IPSet / Qdisc / CIFS)
-          echo "NET_ENHANCE_STATUS=${{ inputs.use_net_enhance && '开启' || '未开启' }}" >> $GITHUB_ENV
+          echo "NET_ENHANCE_STATUS=${{ inputs.use_net_enhance && '开启' || '未开启' }}" >> "$GITHUB_ENV"
 
           if [[ "${{ inputs.cancel_susfs }}" == true ]]; then
             echo "HOOK_TYPE=上游默认" >> "$GITHUB_ENV"
@@ -519,13 +524,15 @@ jobs:
           check_build "${{ inputs.build_a13_5_15 || inputs.build_all }}" "build-a13-5-15" "${{ needs.build-a13-5-15.result }}"
           check_build "${{ inputs.build_a14_6_1 || inputs.build_all }}" "build-a14-6-1" "${{ needs.build-a14-6-1.result }}"
           check_build "${{ inputs.build_a15_6_6 || inputs.build_all }}" "build-a15-6-6" "${{ needs.build-a15-6-6.result }}"
-          [[ "$failed" -ne 0 ]] && exit 1 || true
+          exit "$failed"
 
       # ==================== 检出代码 ====================
       - name: 检出代码
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.sha }}
+          sparse-checkout: |
+            config
+            scripts/susfs_fixes
 
       # ==================== 确定 KSU 引用 ====================
       # 根据实际构建逻辑确定 KernelSU 上游引用
@@ -544,11 +551,11 @@ jobs:
             "FinaSU") BRANCH="master" ;;
             *) echo "错误: 未知变体" >&2; exit 1 ;;
           esac
-          echo "KSU_BRANCH=$BRANCH" >> $GITHUB_ENV
-          echo "BRANCH_INFO=$BRANCH" >> $GITHUB_ENV
+          echo "KSU_BRANCH=$BRANCH" >> "$GITHUB_ENV"
+          echo "BRANCH_INFO=$BRANCH" >> "$GITHUB_ENV"
           # 正式通道选用的 Release 标签（最新通道为空）
-          echo "CHANNEL_TAG=${{ needs.get-manager.outputs.channelTag }}" >> $GITHUB_ENV
-          echo "CHANNEL_NAME=${{ inputs.build_channel }}" >> $GITHUB_ENV
+          echo "CHANNEL_TAG=${{ needs.get-manager.outputs.channelTag }}" >> "$GITHUB_ENV"
+          echo "CHANNEL_NAME=${{ inputs.build_channel }}" >> "$GITHUB_ENV"
 
       # ==================== 获取 KernelSU 提交信息 ====================
       # 获取当前使用的 KernelSU 版本的 Git 提交信息
@@ -568,7 +575,7 @@ jobs:
             if [ "$CUSTOM_ENABLED" = "true" ] && [ -n "$CUSTOM_COMMIT" ]; then
               KSU_REF="$CUSTOM_COMMIT"
               KSU_URL="$REPO_WEB/commit/$CUSTOM_COMMIT"
-              echo "BRANCH_INFO=custom" >> $GITHUB_ENV
+              echo "BRANCH_INFO=custom" >> "$GITHUB_ENV"
             fi
           fi
 
@@ -581,25 +588,23 @@ jobs:
           fi
           if [ -z "${KSU_REF:-}" ] && [ -n "${CHANNEL_TAG:-}" ]; then
             # 正式通道：取 Release 标签指向的提交（annotated tag 优先解引用）
-            COMMIT_HASH=$(git ls-remote $REPO_URL "refs/tags/${CHANNEL_TAG}^{}" | awk '{ print $1 }')
-            if [ -z "$COMMIT_HASH" ]; then
-              COMMIT_HASH=$(git ls-remote $REPO_URL "refs/tags/${CHANNEL_TAG}" | awk '{ print $1 }')
-            fi
+            COMMIT_HASH=$(git ls-remote "$REPO_URL" "refs/tags/$CHANNEL_TAG" "refs/tags/$CHANNEL_TAG^{}" |
+              awk 'index($2, "^{}") {peeled=$1; next} {tag=$1} END {print (peeled ? peeled : tag)}')
             if [ -n "$COMMIT_HASH" ]; then
               KSU_REF=$COMMIT_HASH
               KSU_URL="$REPO_WEB/releases/tag/$CHANNEL_TAG"
-              echo "BRANCH_INFO=release/${CHANNEL_TAG}" >> $GITHUB_ENV
+              echo "BRANCH_INFO=release/${CHANNEL_TAG}" >> "$GITHUB_ENV"
             fi
           fi
 
           if [ -z "${KSU_REF:-}" ]; then
-            COMMIT_HASH=$(git ls-remote $REPO_URL refs/heads/${KSU_BRANCH:-main} | awk '{ print $1 }')
+            COMMIT_HASH=$(git ls-remote "$REPO_URL" "refs/heads/${KSU_BRANCH:-main}" | awk '{ print $1 }')
             KSU_REF=$COMMIT_HASH
             KSU_URL="$REPO_WEB/commit/$COMMIT_HASH"
           fi
 
-          echo "KSU_REF=$KSU_REF" >> $GITHUB_ENV
-          echo "KSU_URL=$KSU_URL" >> $GITHUB_ENV
+          echo "KSU_REF=$KSU_REF" >> "$GITHUB_ENV"
+          echo "KSU_URL=$KSU_URL" >> "$GITHUB_ENV"
 
       # ==================== 获取 SUSFS 提交信息 ====================
       # 获取各版本 SUSFS 的 Git 提交信息
@@ -614,11 +619,15 @@ jobs:
             ["gki_android14_6_1"]="gki-android14-6.1"
             ["gki_android15_6_6"]="gki-android15-6.6"
           )
+          # 固定提交无需联网。其余分支共用一次远端查询。
           for var_name in "${!BRANCH_MAP[@]}"; do
             branch_name="${BRANCH_MAP[$var_name]}"
             COMMIT_HASH=$(bash scripts/susfs_fixes/ref.sh "$KSU_NAME" "$KSU_REF" "$branch_name" config/config)
             if [[ -z "$COMMIT_HASH" ]]; then
-              COMMIT_HASH=$(git ls-remote https://gitlab.com/$GITLAB_OWNER/$GITLAB_REPO.git refs/heads/$branch_name | awk '{ print $1 }')
+              if [[ ! -v remote_heads ]]; then
+                remote_heads=$(git ls-remote --heads "https://gitlab.com/$GITLAB_OWNER/$GITLAB_REPO.git" "${BRANCH_MAP[@]}")
+              fi
+              COMMIT_HASH=$(awk -v ref="refs/heads/$branch_name" '$2 == ref {print $1; exit}' <<< "$remote_heads")
             fi
             if [[ -n "$COMMIT_HASH" ]]; then
               COMMIT_URL="https://gitlab.com/$GITLAB_OWNER/$GITLAB_REPO/-/commit/$COMMIT_HASH"
@@ -633,7 +642,7 @@ jobs:
         run: |
           BUILD_DATE=$(date -u '+%Y-%m-%d %H:%M UTC')
           if [ "${{ inputs.a17_compat }}" != "false" ]; then
-            A17_NOTE="> 本包适配 Android 17 系统版本（已将 LZ4 符号 CRC 还原为官方 OGKI 值，修复 HyperOS4 厂商模块 CRC 校验拒载导致的不开机）：仅 Android 17 系统可正常刷入；设备当前内核须与包同版本系（如 5.10.x ↔ 5.10.x）。"
+            A17_NOTE="> 本包适配 Android 17 系统版本（6.1/6.6 已将 LZ4 符号 CRC 还原为官方 OGKI 值；5.10 已注入 epoll_pwait2 / BPF / uname / trace / SELinux 等 A17 兼容补丁）：仅 Android 17 系统可正常刷入；设备当前内核须与包同版本系（如 5.10.x ↔ 5.10.x）。"
           else
             A17_NOTE="> 本包面向 Android 12-16 系统版本：仅 Android 12/13/14/15/16 系统可正常刷入；设备当前内核须与包同版本系（如 5.10.x ↔ 5.10.x）。"
           fi
@@ -786,10 +795,10 @@ jobs:
           for i in 1 2 3; do
             FULL_TAG=$(gh api "repos/$REPO_OWNER/$REPO_NAME/tags?per_page=100" --jq '[.[].name | select(test("^v?[0-9]"))][0] // empty' 2>/dev/null) && [ -n "$FULL_TAG" ] && break
             FULL_TAG=""
-            sleep 3
+            if (( i < 3 )); then sleep 3; fi
           done
 
-          if [ -n "$FULL_TAG" ] && [ "$(echo "$FULL_TAG" | sed 's/-.*//')" = "$SUS_VERSION" ]; then
+          if [ -n "$FULL_TAG" ] && [ "${FULL_TAG%%-*}" = "$SUS_VERSION" ]; then
             BASE_TAG="$FULL_TAG"
           else
             BASE_TAG="$SUS_VERSION-r0"
@@ -802,7 +811,7 @@ jobs:
             echo "标签生成异常，回退为 $SUS_VERSION-r1"
             NEW_TAG="$SUS_VERSION-r1"
           fi
-          echo "NEW_TAG=$NEW_TAG" >> $GITHUB_ENV
+          echo "NEW_TAG=$NEW_TAG" >> "$GITHUB_ENV"
           echo "生成标签: $NEW_TAG"
 
       # ==================== 下载构建产物 ====================
@@ -857,37 +866,28 @@ jobs:
       # ==================== 上传内核产物 ====================
       - name: 上传内核产物
         run: |
-          # 仅上传模式的 artifact 为散装刷入内容：打成完整 AnyKernel3 包后只上传 zip，
-          # 避免多版本同名散文件（Image/anykernel.sh...）在 Release 上冲突报错；
-          # 上传全部模式（目录内已有 zip + img）保持逐文件上传，互不影响。
-          # --clobber 保证 job 重跑时同名资产覆盖而非报错。
-          for dir in ./downloaded-artifacts/*/; do
-            [ -d "$dir" ] || continue
-            dir="${dir%/}"
-            case "$dir/" in
-              *-Build-Logs/|*-Rejects/|*Manager*/|*susfs-*/) continue ;;
-            esac
-            # 只处理内核刷入包：仅上传模式含 anykernel.sh，上传全部模式含 *-AnyKernel3.zip
-            if [ ! -f "$dir/anykernel.sh" ] && ! ls "$dir"/*-AnyKernel3.zip >/dev/null 2>&1; then
-              continue
-            fi
-            if ! ls "$dir"*.zip >/dev/null 2>&1; then
-              (cd "$dir" && zip -r -q -9 "$(basename "$dir").zip" .)
-              echo "上传 $(basename "$dir").zip..."
-              gh release upload "$NEW_TAG" "$dir/$(basename "$dir").zip" --clobber
+          # 仅上传模式的文件需要重新打包。上传全部时直接复用 ZIP 和三个 Boot 镜像。
+          shopt -s nullglob
+          for dir in ./downloaded-artifacts/*-AnyKernel3; do
+            [[ -d $dir ]] || continue
+            if [[ -f "$dir/anykernel.sh" ]]; then
+              zip_name="${dir##*/}.zip"
+              (cd "$dir" && zip -qr "../$zip_name" .)
+              gh release upload "$NEW_TAG" "./downloaded-artifacts/$zip_name" --clobber
             else
-              for file in "$dir"*; do
-                [ -f "$file" ] || continue
-                echo "上传 $file..."
-                gh release upload "$NEW_TAG" "$file" --clobber
-              done
+              files=("$dir"/*-AnyKernel3.zip "$dir"/*.img)
+              if (( ${#files[@]} )); then
+                gh release upload "$NEW_TAG" "${files[@]}" --clobber
+              fi
             fi
           done
 
       # ==================== 构建摘要 ====================
       - name: 构建摘要
         run: |
-          echo "## 发布已创建" >> $GITHUB_STEP_SUMMARY
-          echo "- **标签**: $NEW_TAG" >> $GITHUB_STEP_SUMMARY
-          echo "- **类型**: ${{ inputs.release_type }}" >> $GITHUB_STEP_SUMMARY
-          echo "- **链接**: https://github.com/$REPO_OWNER/$REPO_NAME/releases/tag/$NEW_TAG" >> $GITHUB_STEP_SUMMARY
+          {
+            echo "## 发布已创建"
+            echo "- **标签**: $NEW_TAG"
+            echo "- **类型**: ${{ inputs.release_type }}"
+            echo "- **链接**: https://github.com/$REPO_OWNER/$REPO_NAME/releases/tag/$NEW_TAG"
+          } >> "$GITHUB_STEP_SUMMARY"

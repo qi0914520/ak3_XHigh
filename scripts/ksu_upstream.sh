@@ -16,7 +16,7 @@ drivers=common/drivers
   exit 1
 }
 # 内核与管理器均按完整 Git 历史计数，不能浅克隆。
-git clone --no-checkout --branch "$branch" "https://github.com/$repo.git" KernelSU
+git clone --filter=blob:none --no-checkout --branch "$branch" "https://github.com/$repo.git" KernelSU
 if [[ -n "$pin" ]]; then
   [[ $pin =~ ^[0-9a-f]{40}$ ]] || { echo "::error::无效的管理器提交"; exit 1; }
   git -C KernelSU cat-file -e "$pin^{commit}" 2>/dev/null || git -C KernelSU fetch origin "$pin"

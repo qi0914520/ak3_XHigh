@@ -78,19 +78,15 @@ on:
       use_zram:
         required: true
         type: boolean
-        default: true
       use_bbg:
         required: true
         type: boolean
-        default: true
       use_net_enhance:
         required: true
         type: boolean
-        default: false
       use_kpm:
         required: true
         type: string
-        default: "disabled (关闭)"
       use_rekernel:
         required: false
         type: boolean
@@ -102,7 +98,6 @@ on:
       enable_susfs:
         required: true
         type: boolean
-        default: true
       droidspaces:
         required: false
         type: string
@@ -125,6 +120,7 @@ jobs:
 
     env:
       ENABLE_SUSFS: ${{ inputs.enable_susfs }}
+      PATCH_KPM: ${{ startsWith(inputs.use_kpm, 'patched') && (inputs.ksu_variant == 'SukiSU-Nova' || inputs.ksu_variant == 'BakaSU') }}
       CCACHE_COMPILERCHECK: "%compiler% -dumpmachine; %compiler% -dumpversion"
       CCACHE_NOHASHDIR: "true"
       CCACHE_HARDLINK: "true"
@@ -143,6 +139,7 @@ jobs:
           echo "构建通道      : ${{ inputs.build_channel }}"
           echo "构建时间      : ${{ inputs.build_time }}"
           echo "SUSFS 状态    : ${{ env.ENABLE_SUSFS }}"
+          echo "A17 兼容      : ${{ inputs.a17_compat }}"
           echo "ZRAM 压缩     : ${{ inputs.use_zram }}"
           echo "BBG 补丁      : ${{ inputs.use_bbg }}"
           echo "网络增强      : ${{ inputs.use_net_enhance }}"
@@ -175,30 +172,25 @@ jobs:
       - name: 初始化构建环境
         run: |
           CONFIG="${{ inputs.android_version }}-${{ inputs.kernel_version }}-${{ inputs.sub_level }}"
-          KERNEL_ROOT="$GITHUB_WORKSPACE/$CONFIG"
+          # 共用固定工作目录，保证各版本的 KernelSU 缓存路径与检出位置一致。
+          KERNEL_ROOT="$GITHUB_WORKSPACE/kernel_workspace"
           mkdir -p "$KERNEL_ROOT"
 
-          cat >> $GITHUB_ENV << EOF
+          cat >> "$GITHUB_ENV" << EOF
           CONFIG=$CONFIG
           KERNEL_ROOT=$KERNEL_ROOT
           DEFCONFIG=$KERNEL_ROOT/common/arch/arm64/configs/gki_defconfig
           SUSFS4KSU=$GITHUB_WORKSPACE/susfs4ksu
           KERNEL_PATCHES=$GITHUB_WORKSPACE/kernel_patches
           SUKISU_NOVA_PATCHES=$GITHUB_WORKSPACE/SukiSU_patch
-          ZZH_PATCHES=$GITHUB_WORKSPACE
           ANYKERNEL3=$GITHUB_WORKSPACE/AnyKernel3
           ACTION_BUILD=$GITHUB_WORKSPACE/Action-Build
-          AVBTOOL=$GITHUB_WORKSPACE/kernel-build-tools/linux-x86/bin/avbtool
-          MKBOOTIMG=$GITHUB_WORKSPACE/mkbootimg/mkbootimg.py
-          UNPACK_BOOTIMG=$GITHUB_WORKSPACE/mkbootimg/unpack_bootimg.py
-          BOOT_SIGN_KEY_PATH=$GITHUB_WORKSPACE/kernel-build-tools/linux-x86/share/avb/testkey_rsa2048.pem
           EOF
 
           mkdir -p "$GITHUB_WORKSPACE/git-repo"
-          curl -L https://storage.googleapis.com/git-repo-downloads/repo -o "$GITHUB_WORKSPACE/git-repo/repo"
+          curl -fsSL --retry 3 https://storage.googleapis.com/git-repo-downloads/repo -o "$GITHUB_WORKSPACE/git-repo/repo"
           chmod 0755 "$GITHUB_WORKSPACE/git-repo/repo"
           echo "$GITHUB_WORKSPACE/git-repo" >> "$GITHUB_PATH"
-          echo "REPO=$GITHUB_WORKSPACE/git-repo/repo" >> $GITHUB_ENV
 
       - name: 显示配置信息
         run: |
@@ -208,58 +200,8 @@ jobs:
             cat "$CONFIG_FILE"
           fi
 
-      - name: 安装编译依赖
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ccache python3 git curl build-essential libssl-dev bison flex libelf-dev dwarves lz4
-
-      - name: 配置 ccache
-        run: |
-          mkdir -p ~/.cache/bazel
-          ccache --version
-          ccache --max-size=2G
-          ccache --set-config=compression=true
-          echo "CCACHE_DIR=$HOME/.ccache" >> $GITHUB_ENV
-
-      - name: 恢复 ccache 缓存
-        uses: actions/cache@v5
-        with:
-          path: ~/.ccache
-          key: ${{ inputs.android_version }}-${{ inputs.kernel_version }}-${{ inputs.sub_level }}-ccache-${{ github.sha }}
-          restore-keys: |
-            ${{ inputs.android_version }}-${{ inputs.kernel_version }}-${{ inputs.sub_level }}-ccache-
-
-      # 仅 6.1+ 走 bazel 构建，持久化 --disk_cache 目录以加速后续构建
-      - name: 恢复 bazel 磁盘缓存
-        if: inputs.android_version != 'android12' && inputs.android_version != 'android13'
-        uses: actions/cache@v5
-        with:
-          path: ~/.cache/bazel
-          key: ${{ inputs.android_version }}-${{ inputs.kernel_version }}-${{ inputs.sub_level }}-bazel-${{ github.sha }}
-          restore-keys: |
-            ${{ inputs.android_version }}-${{ inputs.kernel_version }}-${{ inputs.sub_level }}-bazel-
-            ${{ inputs.android_version }}-${{ inputs.kernel_version }}-bazel-
-          
-      - name: 缓存工具链
-        id: cache-toolchain
-        uses: actions/cache@v5
-        with:
-          path: |
-            kernel-build-tools
-            mkbootimg
-          key: toolchain-${{ runner.os }}-v1
-
-      - name: 下载工具链
-        if: steps.cache-toolchain.outputs.cache-hit != 'true'
-        run: |
-          AOSP_MIRROR=https://android.googlesource.com
-          BRANCH=main-kernel-build-2024
-          git clone $AOSP_MIRROR/kernel/prebuilts/build-tools -b $BRANCH --depth 1 kernel-build-tools
-          git clone $AOSP_MIRROR/platform/system/tools/mkbootimg -b $BRANCH --depth 1 mkbootimg
-
-      - name: 生成签名密钥
-        run: |
-          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 > $BOOT_SIGN_KEY_PATH
+      - name: 补齐编译依赖
+        run: bash scripts/install_build_deps.sh ccache python3 git curl build-essential libssl-dev bison flex libelf-dev dwarves lz4
 
       - name: 配置 Git
         run: |
@@ -270,44 +212,33 @@ jobs:
           git config --global http.lowSpeedLimit 1000
           git config --global http.lowSpeedTime 180
 
-      - name: 克隆依赖仓库
+      - name: 并行拉取本次构建所需的依赖
+        env:
+          NEED_KERNEL_PATCHES: ${{ inputs.kernel_version == '6.6' || inputs.use_net_enhance }}
+          USE_ZRAM: ${{ inputs.use_zram }}
         run: |
-          # 依赖克隆可能遇到瞬时网络错误；递增等待并随机错峰，避免矩阵任务同时重试。
-          # 每次克隆前清理目标目录，防止上次中断的残留使后续尝试必然失败。
-          clone_with_retry() {
-            local repository="$1" destination="$2"
-            shift 2
-            local attempt delay rc=1
-            for attempt in 1 2 3 4 5; do
-              echo "克隆 $repository（第 $attempt/5 次）..."
-              rm -rf -- "$destination" || return 1
-              if git clone "$repository" "$destination" "$@"; then
-                return 0
-              else
-                rc=$?
-              fi
-              if [ "$attempt" -lt 5 ]; then
-                delay=$((15 * (1 << (attempt - 1)) + RANDOM % 10))
-                echo "::warning::克隆 $repository 失败（退出码 $rc），${delay} 秒后重试"
-                sleep "$delay" || return 1
-              fi
-            done
-            rm -rf -- "$destination" || return 1
-            echo "克隆 $repository 失败，已用尽 5 次尝试（退出码 $rc）" >&2
-            return "$rc"
+          # 这里只消费分支当前的文件，计算版本号的驱动仓库仍保留完整提交历史。
+          pids=()
+          clone() {
+            bash scripts/clone_with_retry.sh "$@" --depth=1 &
+            pids+=("$!")
           }
-
-          ANYKERNEL_BRANCH="gki-2.0"
-
-          echo "克隆 AnyKernel3..."
-          clone_with_retry https://github.com/WildKernels/AnyKernel3.git AnyKernel3 -b "$ANYKERNEL_BRANCH"
+          clone https://github.com/WildKernels/AnyKernel3.git AnyKernel3 -b gki-2.0
+          if [[ $NEED_KERNEL_PATCHES == true ]]; then
+            clone https://github.com/WildKernels/kernel_patches.git kernel_patches
+          fi
+          if [[ $USE_ZRAM == true || $PATCH_KPM == true ]]; then
+            clone https://codeberg.org/ShirkNeko/SukiSU_Patch.git SukiSU_patch
+          fi
+          if [[ $ENABLE_SUSFS == true ]]; then
+            clone https://github.com/Numbersf/Action-Build.git Action-Build
+          fi
+          status=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || status=1
+          done
+          (( status == 0 )) || exit 1
           rm -rf AnyKernel3/.git
-
-          echo "准备补丁资源..."
-          clone_with_retry https://github.com/WildKernels/kernel_patches.git kernel_patches
-          clone_with_retry https://codeberg.org/ShirkNeko/SukiSU_Patch.git SukiSU_patch
-          echo "使用当前仓库补丁目录: $ZZH_PATCHES"
-          clone_with_retry https://github.com/Numbersf/Action-Build.git Action-Build --depth=1
 
       - name: 应用 AnyKernel3 刷入模板（按 A17 开关注入系统版本门槛）
         run: |
@@ -326,17 +257,15 @@ jobs:
       - name: 初始化并同步内核源码
         working-directory: ${{ env.KERNEL_ROOT }}
         run: |
-          git clone https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-gnu-6.4.1.git gcc
-
           FORMATTED_BRANCH="${{ inputs.android_version }}-${{ inputs.kernel_version }}-${{ inputs.os_patch_level }}"
           echo "初始化 repo，分支: common-${FORMATTED_BRANCH}"
 
-          $REPO init --depth=1 -u https://android.googlesource.com/kernel/manifest -b common-${FORMATTED_BRANCH} --repo-rev=v2.16
+          repo init --depth=1 -u https://android.googlesource.com/kernel/manifest -b "common-${FORMATTED_BRANCH}" --repo-rev=v2.16
 
-          REMOTE_BRANCH=$(git ls-remote https://android.googlesource.com/kernel/common ${FORMATTED_BRANCH})
+          REMOTE_BRANCH=$(git ls-remote https://android.googlesource.com/kernel/common "${FORMATTED_BRANCH}")
           DEFAULT_MANIFEST_PATH=.repo/manifests/default.xml
 
-          if grep -q deprecated <<< $REMOTE_BRANCH; then
+          if grep -q deprecated <<< "$REMOTE_BRANCH"; then
             echo "检测到已弃用的分支: $FORMATTED_BRANCH"
             sed -i "s/\"${FORMATTED_BRANCH}\"/\"deprecated\/${FORMATTED_BRANCH}\"/g" $DEFAULT_MANIFEST_PATH
           elif [[ -z "$REMOTE_BRANCH" ]]; then
@@ -351,7 +280,6 @@ jobs:
             fi
             LATEST_TAG="${FORMATTED_BRANCH}_r${LATEST_R}"
             echo "使用 tag: ${LATEST_TAG}"
-            REMOTE_BRANCH="refs/tags/${LATEST_TAG}"
             sed -i "s/\"${FORMATTED_BRANCH}\"/\"refs\/tags\/${LATEST_TAG}\"/g" $DEFAULT_MANIFEST_PATH
           fi
 
@@ -360,20 +288,57 @@ jobs:
           SYNC_OK=false
           for SYNC_ATTEMPT in 1 2 3; do
             echo "==> repo sync 第 ${SYNC_ATTEMPT}/3 次尝试"
-            if timeout --kill-after=30 20m $REPO --trace sync -c -j$(nproc --all) --no-tags --fail-fast; then
+            if timeout --kill-after=30 20m repo sync -c -j"$(nproc --all)" --no-tags --fail-fast; then
               SYNC_OK=true
               break
             fi
             echo "::warning title=repo sync 重试::第 ${SYNC_ATTEMPT}/3 次同步失败或超时，清理残留 git 进程后重试"
             pkill -9 -f 'git-remote-https' 2>/dev/null || true
             pkill -9 -f 'android\.googlesource\.com' 2>/dev/null || true
-            sleep 10
+            if (( SYNC_ATTEMPT < 3 )); then sleep 10; fi
           done
           if [ "$SYNC_OK" != "true" ]; then
             echo "::error::repo sync 连续 3 次尝试均失败（上游连接停滞或不可用）"
             exit 1
           fi
-          echo "REMOTE_BRANCH=$REMOTE_BRANCH" >> $GITHUB_ENV
+
+          # 按实际编译入口选择缓存，编译、修补与打包共用同一个镜像目录。
+          if [[ -f build/build.sh ]]; then
+            echo "BUILD_SYSTEM=legacy"
+            echo "IMAGE_DIR=$KERNEL_ROOT/out/${{ inputs.android_version }}-${{ inputs.kernel_version }}/dist"
+            echo "CCACHE_DIR=$HOME/.ccache"
+          else
+            echo "BUILD_SYSTEM=bazel"
+            echo "IMAGE_DIR=$KERNEL_ROOT/bazel-bin/common/kernel_aarch64"
+            echo "BAZEL_DISK_CACHE=$HOME/.cache/gki-bazel"
+          fi >> "$GITHUB_ENV"
+
+      - name: 恢复 ccache 缓存
+        if: env.BUILD_SYSTEM == 'legacy'
+        uses: actions/cache@v5
+        with:
+          path: ~/.ccache
+          key: ${{ inputs.android_version }}-${{ inputs.kernel_version }}-${{ inputs.sub_level }}-ccache-${{ github.sha }}
+          restore-keys: |
+            ${{ inputs.android_version }}-${{ inputs.kernel_version }}-${{ inputs.sub_level }}-ccache-
+
+      - name: 配置 ccache
+        if: env.BUILD_SYSTEM == 'legacy'
+        run: |
+          mkdir -p "$CCACHE_DIR"
+          ccache --max-size=2G --set-config=compression=true
+          ccache -s
+
+      - name: 恢复 Bazel 磁盘缓存
+        if: env.BUILD_SYSTEM == 'bazel'
+        uses: actions/cache@v5
+        with:
+          # 只保存 --disk_cache，避免归档 Bazel 自身的安装、服务和输出目录。
+          path: ${{ env.BAZEL_DISK_CACHE }}
+          key: ${{ inputs.android_version }}-${{ inputs.kernel_version }}-${{ inputs.sub_level }}-bazel-${{ github.sha }}
+          restore-keys: |
+            ${{ inputs.android_version }}-${{ inputs.kernel_version }}-${{ inputs.sub_level }}-bazel-
+            ${{ inputs.android_version }}-${{ inputs.kernel_version }}-bazel-
 
       - name: 提取实际子版本号
         run: |
@@ -382,17 +347,17 @@ jobs:
             EXTRACTED=$(grep '^SUBLEVEL = ' "$KERNEL_ROOT/common/Makefile" | awk '{print $3}')
             [[ -n "$EXTRACTED" ]] && ACTUAL_SUBLEVEL="$EXTRACTED"
           fi
-          echo "ACTUAL_SUBLEVEL=$ACTUAL_SUBLEVEL" >> $GITHUB_ENV
+          echo "ACTUAL_SUBLEVEL=$ACTUAL_SUBLEVEL" >> "$GITHUB_ENV"
           echo "实际子版本号: $ACTUAL_SUBLEVEL"
           if [[ "${{ inputs.sub_level }}" == "X" ]]; then
             CONFIG="${{ inputs.android_version }}-${{ inputs.kernel_version }}-${ACTUAL_SUBLEVEL}"
-            echo "CONFIG=$CONFIG" >> $GITHUB_ENV
+            echo "CONFIG=$CONFIG" >> "$GITHUB_ENV"
             NAME_SUBLEVEL="$ACTUAL_SUBLEVEL"
             echo "LTS 构建: 产物命名使用实际子版本号 $ACTUAL_SUBLEVEL"
           else
             NAME_SUBLEVEL="${{ inputs.sub_level }}"
           fi
-          echo "NAME_SUBLEVEL=$NAME_SUBLEVEL" >> $GITHUB_ENV
+          echo "NAME_SUBLEVEL=$NAME_SUBLEVEL" >> "$GITHUB_ENV"
 
       # 以同步后的实际 SUBLEVEL 判断，避免对已包含上游修复的 LTS 重复打补丁
       - name: 自动应用 CVE-2026-43499 rtmutex 修复链
@@ -435,190 +400,14 @@ jobs:
             fi
           fi
 
-      - name: 确定 KernelSU 分支
-        run: |
-          variant_input="${{ inputs.ksu_variant }}"
-
-          case "$variant_input" in
-            "KernelSU-Next")
-              BRANCH="-s dev"
-              ;;
-            "BakaSU"|"KernelSU")
-              BRANCH="-s main"
-              ;;
-            "FinaSU")
-              BRANCH="-s master"
-              ;;
-            "SukiSU-Nova")
-              if [ "${{ env.ENABLE_SUSFS }}" = "false" ]; then
-                BRANCH="-s main"
-              else
-                BRANCH="-s builtin"
-              fi
-              ;;
-            *)
-              echo "未知变体: $variant_input" >&2
-              exit 1
-              ;;
-          esac
-
-          # 检查自定义提交 (仅对 SukiSU-Nova 生效)
-          CONFIG_FILE="config/config"
-          if [ -f "$CONFIG_FILE" ]; then
-            CUSTOM_ENABLED=$(grep "^custom=" "$CONFIG_FILE" | cut -d'=' -f2)
-            if [ "$CUSTOM_ENABLED" == "true" ] && [ "$variant_input" == "SukiSU-Nova" ]; then
-              SUKISU_NOVA_COMMIT=$(grep "^sukisu-nova=" "$CONFIG_FILE" | cut -d'=' -f2)
-              if [ -n "$SUKISU_NOVA_COMMIT" ]; then
-                BRANCH="-s $SUKISU_NOVA_COMMIT"
-                echo "SukiSU-Nova 使用自定义提交: $SUKISU_NOVA_COMMIT"
-              fi
-            fi
-          fi
-
-          echo "BRANCH=$BRANCH" >> $GITHUB_ENV
-          echo "KSU 分支: $BRANCH"
-
-      # KernelSU 仓库缓存：镜像较慢（blobless 克隆实测也要 2 分多），命中后只做增量 fetch。
-      # 键带 run_id/run_attempt，每次保存新副本；restore-keys 取最近一次。
-      - name: 恢复 KernelSU 仓库缓存
-        # 只有 SukiSU-Nova 复用缓存（其检出走 ksu_clone_setup.sh）；FinaSU/BakaSU 无条件 clone
-        if: inputs.ksu_variant == 'SukiSU-Nova'
-        uses: actions/cache/restore@v5
-        with:
-          path: kernel_workspace/KernelSU
-          key: ksu-repo-${{ inputs.ksu_variant }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: |
-            ksu-repo-${{ inputs.ksu_variant }}-
-
       - name: 添加 KernelSU
-        working-directory: ${{ env.KERNEL_ROOT }}
+        uses: ./.github/actions/setup-ksu
         env:
-          KSU_COMMIT: ${{ inputs.ksu_commit }}
+          KSU_TYPE: ${{ inputs.ksu_variant }}
+          KSU_PIN: ${{ inputs.ksu_commit }}
+          KSU_CONFIG: ${{ github.workspace }}/config/config
           KSU_CERT_SIZE: ${{ inputs.ksu_cert_size }}
           KSU_CERT_HASH: ${{ inputs.ksu_cert_hash }}
-        run: |
-          case "${{ inputs.ksu_variant }}" in
-            KernelSU|KernelSU-Next)
-              bash "$GITHUB_WORKSPACE/scripts/ksu_upstream.sh" "${{ inputs.ksu_variant }}" "$KSU_COMMIT"
-              ;;
-            "SukiSU-Nova")
-              echo "添加 ${{ inputs.ksu_variant }}..."
-              # 克隆/检出统一交给 scripts/ksu_clone_setup.sh：部分克隆下 setup.sh 的
-              # checkout 会按需拉 blob，镜像 TLS 断连时它只打印 "[-] Checkout default
-              # branch" 就静默留在 main；SUSFS 2026-12-05 重构后 main 没有新接口，
-              # 补丁阶段必中断（运行 47528498483）。脚本会预热目标分支 blob、重试，
-              # 并在 setup.sh 之后复核分支与 common/drivers/kernelsu 链接。
-              bash "$GITHUB_WORKSPACE/scripts/ksu_clone_setup.sh" KernelSU "$BRANCH"
-              # 内核侧 KSU 版本来源对齐官方最新上传 Manager 构建：
-              # 版本公式（VERSION_BASE/OFFSET 与加减号）随上游发布变化，统一由
-              # .github/scripts/ksu-version.sh 读源码求值；版本块位置也随上游重构变动
-              # （2026-11 起 builtin 挪进 kernel/kbuild-config/version.mk）。按内容定位
-              # 版本块再把 REPO_BRANCH 改写为官方构建提交，保证内核 KSU 版本与拉取的
-              # 管理器安装包严格一致
-              if [ -n "$KSU_COMMIT" ] && [ "$BRANCH" != "-s main" ] && [ "$BRANCH" != "-s builtin" ]; then
-                echo "SukiSU-Nova 使用自定义提交（$BRANCH），跳过管理器版本对齐"
-              elif [ -n "$KSU_COMMIT" ]; then
-                if ! git -C KernelSU fetch origin "$KSU_COMMIT" 2>/dev/null; then
-                  # 上游不允许按未取到的提交直接 fetch，整仓补一次分支与标签
-                  git -C KernelSU fetch -q origin '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*' 2>/dev/null || true
-                fi
-                if ! git -C KernelSU cat-file -e "$KSU_COMMIT^{commit}" 2>/dev/null; then
-                  echo "::error::官方构建提交 $KSU_COMMIT 不在 KernelSU 仓库中，无法对齐版本来源"
-                  exit 1
-                fi
-                KSU_VERSION_SOURCE=""
-                for ksu_ver_cand in KernelSU/kernel/kbuild-config/version.mk KernelSU/kernel/Kbuild KernelSU/kernel/Makefile; do
-                  if [ -f "$ksu_ver_cand" ] && grep -qE '^REPO_BRANCH[[:space:]]*[:?+]?=' "$ksu_ver_cand"; then
-                    KSU_VERSION_SOURCE="$ksu_ver_cand"
-                    break
-                  fi
-                done
-                if [ -z "$KSU_VERSION_SOURCE" ]; then
-                  echo "::error::KernelSU 树里找不到定义 REPO_BRANCH 的版本块（kernel/kbuild-config/version.mk、kernel/Kbuild、kernel/Makefile 都不含）"
-                  exit 1
-                fi
-                if ! sed -i -E "s|^(REPO_BRANCH[[:space:]]*[:?+]?=).*$|\1 $KSU_COMMIT|" "$KSU_VERSION_SOURCE"; then
-                  echo "::error::改写 $KSU_VERSION_SOURCE 的 REPO_BRANCH 失败，无法对齐管理器版本"
-                  exit 1
-                fi
-                if ! grep -qE "^REPO_BRANCH[[:space:]]*[:?+]?=[[:space:]]*$KSU_COMMIT[[:space:]]*\$" "$KSU_VERSION_SOURCE"; then
-                  echo "::error::未能在 $KSU_VERSION_SOURCE 中对齐 REPO_BRANCH（上游结构可能已变化），无法对齐管理器版本"
-                  exit 1
-                fi
-                KSU_PIN_VERSION=$(bash "$GITHUB_WORKSPACE/.github/scripts/ksu-version.sh" KernelSU "$KSU_COMMIT" "${KSU_VERSION_SOURCE#KernelSU/}" 2>/dev/null || echo "未知")
-                echo "SukiSU-Nova 内核侧版本来源已对齐官方上传构建提交 $KSU_COMMIT (KSU 版本 $KSU_PIN_VERSION)"
-              fi
-              bash "$GITHUB_WORKSPACE/scripts/ksu_post_setup.sh" KernelSU sukisu-nova
-              ;;
-            "BakaSU")
-              echo "添加 BakaSU..."
-              curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" | bash $BRANCH
-              # 内核侧 KernelSU 检出到官方最新上传 Manager 构建的同一提交
-              #（Kbuild 以 30700 + git 提交数 计算版本，与官方管理器 versionCode 同源同值），
-              # 保证内核 KSU 版本与拉取的管理器安装包严格一致
-              if [ -n "$KSU_COMMIT" ]; then
-                if ! git -C KernelSU checkout --detach "$KSU_COMMIT" 2>/dev/null; then
-                  git -C KernelSU fetch origin "$KSU_COMMIT"
-                  git -C KernelSU checkout --detach "$KSU_COMMIT"
-                fi
-                if [ "$(git -C KernelSU rev-parse HEAD)" != "$KSU_COMMIT" ]; then
-                  echo "::error::KernelSU 检出官方构建提交 $KSU_COMMIT 失败，无法对齐管理器版本"
-                  exit 1
-                fi
-                echo "KernelSU 已检出到官方上传构建提交 $KSU_COMMIT (KSU 版本 $((30700 + $(git -C KernelSU rev-list --count HEAD))))"
-              fi
-              bash "$GITHUB_WORKSPACE/scripts/ksu_post_setup.sh" KernelSU bakasu
-              ;;
-            "FinaSU")
-              echo "添加 ${{ inputs.ksu_variant }}..."
-              rm -rf KernelSU
-              git clone https://github.com/LyraVoid/FinaSU.git KernelSU
-              # 内核侧检出到 get-manager 选定的提交：正式通道为 Release 标签提交，
-              # 最新通道为 build-manager.yml 最新构建提交；Kbuild 以 30000 + git
-              # 提交数计算版本，与对应管理器 versionCode 同源同值
-              if [ -n "$KSU_COMMIT" ]; then
-                if ! git -C KernelSU checkout --detach "$KSU_COMMIT" 2>/dev/null; then
-                  git -C KernelSU fetch origin "$KSU_COMMIT"
-                  git -C KernelSU checkout --detach "$KSU_COMMIT"
-                fi
-                if [ "$(git -C KernelSU rev-parse HEAD)" != "$KSU_COMMIT" ]; then
-                  echo "::error::KernelSU 检出官方构建提交 $KSU_COMMIT 失败，无法对齐管理器版本"
-                  exit 1
-                fi
-                echo "KernelSU 已检出到官方上传构建提交 $KSU_COMMIT (KSU 版本 $((30000 + $(git -C KernelSU rev-list --count HEAD))))"
-              fi
-              # 已完成克隆与提交锁定，直接完成树内软链及 Makefile / Kconfig 挂载
-              DRIVER_DIR="$KERNEL_ROOT/common/drivers"
-              ln -sfn "$(realpath --relative-to="$DRIVER_DIR" "$KERNEL_ROOT/KernelSU/kernel")" "$DRIVER_DIR/kernelsu"
-              grep -q "obj-.*CONFIG_KSU.*kernelsu/" "$DRIVER_DIR/Makefile" || \
-                echo 'obj-$(CONFIG_KSU) += kernelsu/' >> "$DRIVER_DIR/Makefile"
-              if ! grep -q 'source "drivers/kernelsu/Kconfig"' "$DRIVER_DIR/Kconfig"; then
-                sed -i "/endmenu/i source \"drivers/kernelsu/Kconfig\"" "$DRIVER_DIR/Kconfig"
-              fi
-              # 注入 FinaSU 官方管理器签名证书到内核第二信任槽
-              GH_TOKEN="${{ secrets.GITHUB_TOKEN }}" \
-                bash "$GITHUB_WORKSPACE/scripts/finasu_compat/inject_cert.sh" KernelSU/kernel/Kbuild
-              bash "$GITHUB_WORKSPACE/scripts/ksu_post_setup.sh" KernelSU finasu
-              ;;
-            *)
-              echo "未知变体: ${{ inputs.ksu_variant }}" >&2
-              exit 1
-              ;;
-          esac
-
-          if [ -d "KernelSU/.git" ]; then
-            KSU_LATEST_COMMIT_DATE=$(git -C KernelSU log -1 --date=format:'%Y-%m-%d %H:%M:%S %z' --format='%cd')
-            echo "KSU_LATEST_COMMIT_DATE=$KSU_LATEST_COMMIT_DATE" >> $GITHUB_ENV
-          else
-            echo "KSU_LATEST_COMMIT_DATE=未知" >> $GITHUB_ENV
-          fi
-
-      - name: 保存 KernelSU 仓库缓存
-        if: inputs.ksu_variant == 'SukiSU-Nova'
-        uses: actions/cache/save@v5
-        with:
-          path: kernel_workspace/KernelSU
-          key: ksu-repo-${{ inputs.ksu_variant }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       # 在内核源码和 KSU 准备完成后再获取 SUSFS，避免在前期集中拉取。
       - name: 克隆 SUSFS 源码
@@ -626,46 +415,8 @@ jobs:
         run: |
           set -euo pipefail
 
-          clone_susfs() {
-            local repository="$1" rc
-            rm -rf -- susfs4ksu || return 1
-            if git clone "$repository" -b "$SUSFS_BRANCH" susfs4ksu; then
-              return 0
-            else
-              rc=$?
-            fi
-            rm -rf -- susfs4ksu || return 1
-            return "$rc"
-          }
-
-          clone_susfs_with_retry() {
-            local attempt delay rc=1
-            for attempt in 1 2 3 4 5; do
-              echo "克隆 $1（第 $attempt/5 次）..."
-              if clone_susfs "$1"; then
-                return 0
-              else
-                rc=$?
-              fi
-              if [ "$attempt" -lt 5 ]; then
-                delay=$((15 * (1 << (attempt - 1)) + RANDOM % 10))
-                echo "::warning::克隆 $1 失败（退出码 $rc），${delay} 秒后重试"
-                sleep "$delay" || return 1
-              fi
-            done
-            return "$rc"
-          }
-
-          # 克隆失败直接报错，避免遗漏所选功能后继续构建。
-          susfs_clone_failed() {
-            echo "::error::无法获取 SUSFS 分支 $1"
-            exit 1
-          }
-
           SUSFS_BRANCH="gki-${{ inputs.android_version }}-${{ inputs.kernel_version }}"
-          echo "克隆 SUSFS (分支: $SUSFS_BRANCH)..."
-          clone_susfs_with_retry https://gitlab.com/simonpunk/susfs4ksu.git \
-            || susfs_clone_failed "$SUSFS_BRANCH"
+          bash scripts/clone_with_retry.sh https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu -b "$SUSFS_BRANCH"
 
           SUSFS_PIN=$(bash "$GITHUB_WORKSPACE/scripts/susfs_fixes/ref.sh" "${{ inputs.ksu_variant }}" \
             "$(git -C "$KERNEL_ROOT/KernelSU" rev-parse HEAD)" "$SUSFS_BRANCH" config/config)
@@ -683,20 +434,8 @@ jobs:
           KSU_VERSION=""
           if [[ "${{ inputs.ksu_variant }}" == KernelSU || "${{ inputs.ksu_variant }}" == KernelSU-Next ]]; then
             KSU_VERSION="${KSUVER:?未获取到 KernelSU 版本号}"
-          elif [ -n "${{ inputs.ksu_commit }}" ] && [ -d KernelSU/.git ]; then
-            KSU_COUNT=$(git -C KernelSU rev-list --count "${{ inputs.ksu_commit }}" 2>/dev/null || echo "")
-            if [ -n "$KSU_COUNT" ]; then
-              case "${{ inputs.ksu_variant }}" in
-                SukiSU-Nova)
-                  # 版本公式与版本块位置都随上游调整（2026-11 起进 kernel/kbuild-config/version.mk），
-                  # 统一交给 ksu-version.sh 按提交自行挑选版本块文件
-                  KSU_VERSION_FILE="kernel/Kbuild"
-                  KSU_VERSION=$(bash "$GITHUB_WORKSPACE/.github/scripts/ksu-version.sh" KernelSU "${{ inputs.ksu_commit }}" "$KSU_VERSION_FILE" 2>/dev/null || echo $((30000 + KSU_COUNT + 996)))
-                  ;;
-                BakaSU) KSU_VERSION=$((30700 + KSU_COUNT)) ;;
-                FinaSU) KSU_VERSION=$((30000 + KSU_COUNT)) ;;
-              esac
-            fi
+          elif [[ -n "${{ inputs.ksu_commit }}" ]]; then
+            KSU_VERSION="${KSUVER:-}"
           fi
           # 启用 NoMount 时包名在内核版本后追加标记（CONFIG 只在本步骤内改名，不影响目录与 env）
           if [ "${{ inputs.use_nomount }}" = "true" ]; then
@@ -711,7 +450,7 @@ jobs:
           if [[ "${{ inputs.kernel_version }}" == "6.6" && "$ACTUAL_SUBLEVEL" == "118" && "${{ inputs.a17_compat }}" == "true" ]]; then
             AK3_NAME="${AK3_NAME}(红米系)"
           fi
-          echo "AK3_NAME=$AK3_NAME" >> $GITHUB_ENV
+          echo "AK3_NAME=$AK3_NAME" >> "$GITHUB_ENV"
           echo "AnyKernel3 命名: $AK3_NAME"
 
       # FinaSU 的内核侧 SUSFS 集成已并入 scripts/susfs_fixes/apply.sh：
@@ -762,14 +501,14 @@ jobs:
             echo "::error::Droidspaces 补丁仓库克隆失败"
             exit 1
           fi
-          echo "DROIDSPACES_PATCHES=/tmp/Droidspaces-OSS/Documentation/resources/kernel-patches/GKI" >> $GITHUB_ENV
+          echo "DROIDSPACES_PATCHES=/tmp/Droidspaces-OSS/Documentation/resources/kernel-patches/GKI" >> "$GITHUB_ENV"
 
       - name: 备份基准 defconfig
         run: cp "$DEFCONFIG" "$DEFCONFIG.orig"
 
       - name: 集成 NoMount 挂载元模块
         if: inputs.use_nomount
-        run: KERNEL_ROOT="$KERNEL_ROOT" DEFCONFIG="$DEFCONFIG" bash "$GITHUB_WORKSPACE/scripts/nomount_setup.sh"
+        run: bash scripts/nomount_setup.sh
 
       - name: 集成 Droidspaces 支持
         if: inputs.droidspaces != 'off'
@@ -822,14 +561,13 @@ jobs:
             fi
           }
 
-          config_defined() {
-            local name="${1#CONFIG_}"
-            grep -RqsE --include='Kconfig*' "^[[:space:]]*(menuconfig|config)[[:space:]]+${name}$" .
-          }
-
+          # 一次读取 Kconfig，避免为每个可选网络配置重复遍历整棵内核树。
+          network_symbols=$(LC_ALL=C grep -RhsE --exclude-dir=.git --include='Kconfig*' \
+            '^[[:space:]]*(menuconfig|config)[[:space:]]+(NETFILTER_XT_|IP_SET|IP_NF_TARGET_)[[:alnum:]_]*$' . \
+            | awk '{print "CONFIG_" $2}' || true)
           enable_config_if_defined() {
             local cfg="$1"
-            if config_defined "$cfg"; then
+            if grep -qxF "$cfg" <<< "$network_symbols"; then
               enable_config "$cfg"
             else
               echo "  当前内核未定义: $cfg，跳过"
@@ -1087,6 +825,11 @@ jobs:
             rm -f fs/unicode/*.rej
           fi
 
+      - name: 应用 5.10 Android 17 兼容补丁
+        if: inputs.kernel_version == '5.10' && inputs.a17_compat == true
+        working-directory: ${{ env.KERNEL_ROOT }}/common
+        run: bash "$GITHUB_WORKSPACE/scripts/a17_510_compat/apply.sh" .
+
       - name: 配置 ZRAM LZ4 补丁栈
         if: inputs.use_zram
         working-directory: ${{ env.KERNEL_ROOT }}/common
@@ -1105,9 +848,9 @@ jobs:
           LZ4K_OPLUS_PATCH=$(pick_zram_patch lz4k_oplus.patch)
 
           MISSING=""
-          [ -d "$ZZH_PATCHES/zram/lz4" ] || MISSING="$MISSING zram/lz4"
-          [ -f "$ZZH_PATCHES/zram/apply_lz4_neon.sh" ] || MISSING="$MISSING zram/apply_lz4_neon.sh"
-          [ -d "$ZZH_PATCHES/zram/include/linux" ] || MISSING="$MISSING zram/include/linux"
+          [ -d "$GITHUB_WORKSPACE/zram/lz4" ] || MISSING="$MISSING zram/lz4"
+          [ -f "$GITHUB_WORKSPACE/zram/apply_lz4_neon.sh" ] || MISSING="$MISSING zram/apply_lz4_neon.sh"
+          [ -d "$GITHUB_WORKSPACE/zram/include/linux" ] || MISSING="$MISSING zram/include/linux"
           [ -d "$SUKISU_NOVA_PATCHES/other/zram/lz4k" ] || MISSING="$MISSING SukiSU_patch/other/zram/lz4k"
           [ -d "$SUKISU_NOVA_PATCHES/other/zram/lz4k_oplus" ] || MISSING="$MISSING SukiSU_patch/other/zram/lz4k_oplus"
           [ -n "$LZ4KD_PATCH" ] || MISSING="$MISSING SukiSU_patch/other/zram/zram_patch/${{ inputs.kernel_version }}/lz4kd.patch"
@@ -1125,9 +868,9 @@ jobs:
           echo "升级 LZ4..."
           rm -f lib/lz4/lz4_compress.c lib/lz4/lz4_decompress.c lib/lz4/lz4defs.h lib/lz4/lz4hc_compress.c
 
-          cp -r $ZZH_PATCHES/zram/lz4/* ./lib/lz4/
-          cp -r $ZZH_PATCHES/zram/include/linux/* ./include/linux/
-          if ! bash $ZZH_PATCHES/zram/apply_lz4_neon.sh; then
+          cp -r "$GITHUB_WORKSPACE/zram/lz4"/* ./lib/lz4/
+          cp -r "$GITHUB_WORKSPACE/zram/include/linux"/* ./include/linux/
+          if ! bash "$GITHUB_WORKSPACE/zram/apply_lz4_neon.sh"; then
             zram_step_fail "apply_lz4_neon.sh 执行失败"
           fi
 
@@ -1135,10 +878,10 @@ jobs:
             echo "f2fs-\$(CONFIG_F2FS_IOSTAT) += iostat.o" >> "fs/f2fs/Makefile"
           fi
 
-          cp -r $SUKISU_NOVA_PATCHES/other/zram/lz4k/include/linux/* ./include/linux/
-          cp -r $SUKISU_NOVA_PATCHES/other/zram/lz4k/lib/* ./lib/
-          cp -r $SUKISU_NOVA_PATCHES/other/zram/lz4k/crypto/* ./crypto/
-          cp -r $SUKISU_NOVA_PATCHES/other/zram/lz4k_oplus ./lib/
+          cp -r "$SUKISU_NOVA_PATCHES/other/zram/lz4k/include/linux"/* ./include/linux/
+          cp -r "$SUKISU_NOVA_PATCHES/other/zram/lz4k/lib"/* ./lib/
+          cp -r "$SUKISU_NOVA_PATCHES/other/zram/lz4k/crypto"/* ./crypto/
+          cp -r "$SUKISU_NOVA_PATCHES/other/zram/lz4k_oplus" ./lib/
 
           cp "$LZ4KD_PATCH" ./lz4kd.patch
           if ! patch -p1 -F 3 < lz4kd.patch; then
@@ -1232,7 +975,7 @@ jobs:
           fi
 
           if grep -q "CONFIG_ZSMALLOC=y" "$CONFIG_FILE" && grep -q "CONFIG_ZRAM=y" "$CONFIG_FILE"; then
-            cat "$ZZH_PATCHES/config/zram.config" >> "$CONFIG_FILE"
+            cat "$GITHUB_WORKSPACE/config/zram.config" >> "$CONFIG_FILE"
           fi
 
       - name: 添加 BBG 基带保护补丁
@@ -1466,6 +1209,8 @@ jobs:
           exit 1
 
       - name: 配置内核选项
+        env:
+          USE_KPM: ${{ inputs.use_kpm }}
         working-directory: ${{ env.KERNEL_ROOT }}
         run: |
           # KSU/KPM 依赖 KALLSYMS_ALL；基础 gki_defconfig 未显式开启时补进 fragment。
@@ -1480,8 +1225,8 @@ jobs:
           EOF
 
           if [ "${{ inputs.ksu_variant }}" == "SukiSU-Nova" ] || [ "${{ inputs.ksu_variant }}" == "BakaSU" ]; then
-            if [[ "${{ inputs.use_kpm }}" == enabled* ]] || [[ "${{ inputs.use_kpm }}" == patched* ]]; then
-              if grep -RqsE '^[[:space:]]*config[[:space:]]+KPM([[:space:]]|$)' common KernelSU 2>/dev/null; then
+            if [[ $USE_KPM == enabled* || $USE_KPM == patched* ]]; then
+              if grep -RqsE --exclude-dir=.git '^[[:space:]]*config[[:space:]]+KPM([[:space:]]|$)' KernelSU common 2>/dev/null; then
                 echo "CONFIG_KPM=y" >> "$DEFCONFIG"
               else
                 echo "错误: 已请求启用 KPM，但当前 KernelSU 代码未声明 CONFIG_KPM" >&2
@@ -1492,7 +1237,7 @@ jobs:
               echo "# CONFIG_KPM is not set" >> "$DEFCONFIG"
             fi
           else
-            if [[ "${{ inputs.use_kpm }}" == enabled* ]] || [[ "${{ inputs.use_kpm }}" == patched* ]]; then
+            if [[ $USE_KPM == enabled* || $USE_KPM == patched* ]]; then
               echo "::warning title=KPM 不适用::${{ inputs.ksu_variant }} 不支持 KPM，已忽略该选项继续构建"
               if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
                 echo "" >> "$GITHUB_STEP_SUMMARY"
@@ -1653,9 +1398,8 @@ jobs:
                 sed -i '/KMI_SYMBOL_LIST_STRICT_MODE/d' ./common/build.config.gki.aarch64
               fi
 
-              if [ -f "build/build.sh" ]; then
+              if [[ $BUILD_SYSTEM == legacy ]]; then
                 LTO=thin BUILD_CONFIG=common/build.config.gki.aarch64 build/build.sh CC="/usr/bin/ccache clang" || exit 1
-                strings "out/${{ inputs.android_version }}-${{ inputs.kernel_version }}/dist/Image" | grep 'Linux version'
               else
                 # 提取 gki_defconfig 修改到 fragment，避免 bazel trim 检查失败
                 FRAG="common/arch/arm64/configs/ksu.fragment"
@@ -1669,13 +1413,9 @@ jobs:
                   FRAG_FLAG="--defconfig_fragment=//common:arch/arm64/configs/ksu.fragment"
                 fi
                 LTO_FLAG="--lto=thin"
-                tools/bazel build --disk_cache=/home/runner/.cache/bazel --config=fast $LTO_FLAG $FRAG_FLAG //common:kernel_aarch64_dist || exit 1
-                strings ./bazel-bin/common/kernel_aarch64/Image | grep 'Linux version'
+                tools/bazel build --disk_cache="$BAZEL_DISK_CACHE" --config=fast $LTO_FLAG $FRAG_FLAG //common:kernel_aarch64_dist || exit 1
               fi
-
-              echo "当前 KSU 最新提交日期: ${KSU_LATEST_COMMIT_DATE}"
-              echo "当前 SUSFS 最新提交日期: ${SUSFS_LATEST_COMMIT_DATE:-未启用}"
-              echo "如果日期不同或相差过远则补丁失效、编译失败"
+              strings "$IMAGE_DIR/Image" | grep 'Linux version'
             } 2>&1 | tee "$LOG_FILE"
 
             BUILD_STATUS=${PIPESTATUS[0]}
@@ -1724,21 +1464,16 @@ jobs:
           compression-level: 9
 
       - name: 应用 KPM 补丁（构建期修补 Image）
-        if: startsWith(inputs.use_kpm, 'patched') && (inputs.ksu_variant == 'SukiSU-Nova' || inputs.ksu_variant == 'BakaSU')
+        if: env.PATCH_KPM == 'true'
         run: |
           set -e
-          if [ "${{ inputs.android_version }}" == "android12" ] || [ "${{ inputs.android_version }}" == "android13" ]; then
-            TARGET_PATH="$KERNEL_ROOT/out/${{ inputs.android_version }}-${{ inputs.kernel_version }}/dist"
-          else
-            TARGET_PATH="$KERNEL_ROOT/bazel-bin/common/kernel_aarch64"
-          fi
-          echo "KPM 补丁目标目录: $TARGET_PATH"
-          if [ ! -f "$TARGET_PATH/Image" ]; then
-            echo "::error::未找到 $TARGET_PATH/Image，无法应用 KPM 补丁"
+          echo "KPM 补丁目标目录: $IMAGE_DIR"
+          if [ ! -f "$IMAGE_DIR/Image" ]; then
+            echo "::error::未找到 $IMAGE_DIR/Image，无法应用 KPM 补丁"
             exit 1
           fi
 
-          cd "$TARGET_PATH"
+          cd "$IMAGE_DIR"
           # patch_linux 为内置 kpimg 的 kptools：无参数运行时默认读取 ./Image 并输出 ./oImage
           if ! cp -f "$SUKISU_NOVA_PATCHES/kpm/patch_linux" ./patch; then
             echo "::error::未找到 KPM 修补工具 $SUKISU_NOVA_PATCHES/kpm/patch_linux"
@@ -1756,11 +1491,6 @@ jobs:
           mv -f ./oImage ./Image
           echo "已用 kptools 在构建期完成 KPM 修补"
 
-          # 用修补后的 Image 重新生成 lz4，保证 boot-lz4 变体同样支持 KPM
-          if [ -f ./Image.lz4 ]; then
-            lz4 -f -9 --content-size ./Image ./Image.lz4
-            echo "已用修补后的 Image 重新生成 Image.lz4"
-          fi
           echo "刷入 AnyKernel3 或任意 boot 镜像时无需再打 KPM 补丁"
 
       - name: 还原 LZ4 符号官方 CRC（修复 ZRAM 补丁栈导致的厂商模块 CRC 拒载）
@@ -1775,97 +1505,51 @@ jobs:
               exit 0
               ;;
           esac
-          if [ "${{ inputs.android_version }}" == "android12" ] || [ "${{ inputs.android_version }}" == "android13" ]; then
-            TARGET_PATH="$KERNEL_ROOT/out/${{ inputs.android_version }}-${{ inputs.kernel_version }}/dist"
-          else
-            TARGET_PATH="$KERNEL_ROOT/bazel-bin/common/kernel_aarch64"
-          fi
-          if [ ! -f "$TARGET_PATH/Image" ]; then
-            echo "::error::未找到 $TARGET_PATH/Image，无法执行 LZ4 CRC 还原"
+          if [ ! -f "$IMAGE_DIR/Image" ]; then
+            echo "::error::未找到 $IMAGE_DIR/Image，无法执行 LZ4 CRC 还原"
             exit 1
           fi
-          python3 "$GITHUB_WORKSPACE/scripts/a17_crc_restore.py" "$TARGET_PATH/Image" "${{ inputs.kernel_version }}"
+          python3 "$GITHUB_WORKSPACE/scripts/a17_crc_restore.py" "$IMAGE_DIR/Image" "${{ inputs.kernel_version }}"
 
-      - name: 准备 Boot 镜像
+      - name: 准备并检查 AnyKernel3 刷入包
         run: |
-          mkdir -p bootimgs
-
-          if [ "${{ inputs.android_version }}" == "android12" ] || [ "${{ inputs.android_version }}" == "android13" ]; then
-            SRC_DIR="$KERNEL_ROOT/out/${{ inputs.android_version }}-${{ inputs.kernel_version }}/dist"
-          else
-            SRC_DIR="$KERNEL_ROOT/bazel-bin/common/kernel_aarch64"
-          fi
-
-          cp "$SRC_DIR/Image" ./bootimgs/
-          cp "$SRC_DIR/Image.lz4" ./bootimgs/
-          cp "$SRC_DIR/Image" ./
-          cp "$SRC_DIR/Image.lz4" ./
-          gzip -n -k -f -9 ./Image > ./Image.gz
-          python3 "$GITHUB_WORKSPACE/scripts/ak3_pkg_check.py" ./Image "$ANYKERNEL3/anykernel.sh" --with-ksu --susfs "$ENABLE_SUSFS"
+          cp "$IMAGE_DIR/Image" "$ANYKERNEL3/Image"
+          python3 scripts/ak3_pkg_check.py "$ANYKERNEL3/Image" "$ANYKERNEL3/anykernel.sh" --with-ksu --susfs "$ENABLE_SUSFS"
 
       - name: 创建 AnyKernel3 压缩包
         if: inputs.artifact_upload_mode == '上传全部'
+        working-directory: AnyKernel3
+        run: zip -qr "../${AK3_NAME}-AnyKernel3.zip" ./*
+
+      - name: 缓存 Boot 打包工具
+        if: inputs.artifact_upload_mode == '上传全部'
+        id: cache-boot-tools
+        uses: actions/cache@v5
+        with:
+          path: |
+            kernel-build-tools/linux-x86/bin/avbtool
+            mkbootimg
+          key: boot-tools-${{ runner.os }}-main-kernel-build-2024-v1
+
+      - name: 下载 Boot 打包工具
+        if: inputs.artifact_upload_mode == '上传全部' && steps.cache-boot-tools.outputs.cache-hit != 'true'
         run: |
-          cd "$ANYKERNEL3"
-          ZIP_NAME="${AK3_NAME}-AnyKernel3.zip"
-          mv ../Image ./Image
-          zip -r "../$ZIP_NAME" ./*
+          mirror=https://android.googlesource.com
+          branch=main-kernel-build-2024
+          git clone --depth=1 -b "$branch" --filter=blob:none --no-checkout "$mirror/kernel/prebuilts/build-tools" kernel-build-tools
+          git -C kernel-build-tools checkout HEAD -- linux-x86/bin/avbtool
+          git clone --depth=1 -b "$branch" "$mirror/platform/system/tools/mkbootimg" mkbootimg
+          rm -rf mkbootimg/.git
 
-      - name: 整理 AnyKernel3 刷入包 (仅上传模式)
-        if: inputs.artifact_upload_mode != '上传全部'
-        run: |
-          mv ./Image "$ANYKERNEL3/Image"
-          mkdir -p "$GITHUB_WORKSPACE/AnyKernel3-package"
-          cp -a "$ANYKERNEL3/." "$GITHUB_WORKSPACE/AnyKernel3-package/"
-
-      - name: 构建 Boot 镜像 (Android 12)
-        if: inputs.android_version == 'android12'
-        working-directory: bootimgs
-        run: |
-          GKI_URL=https://dl.google.com/android/gki/gki-certified-boot-android12-5.10-${{ inputs.os_patch_level }}_${{ inputs.revision }}.zip
-          FALLBACK_URL=https://dl.google.com/android/gki/gki-certified-boot-android12-5.10-2023-01_r1.zip
-
-          status=$(curl -sL -w "%{http_code}" "$GKI_URL" -o /dev/null)
-          if [ "$status" = "200" ]; then
-            curl -Lo gki-kernel.zip "$GKI_URL"
-          else
-            curl -Lo gki-kernel.zip "$FALLBACK_URL"
-          fi
-
-          unzip gki-kernel.zip && rm gki-kernel.zip
-          $UNPACK_BOOTIMG --boot_img="$(pwd)/boot-5.10.img"
-
-          gzip -n -k -f -9 ./Image > ./Image.gz
-
-          $MKBOOTIMG --header_version 4 --kernel Image --output boot.img --ramdisk out/ramdisk --os_version 12.0.0 --os_patch_level "${{ inputs.os_patch_level }}"
-          $AVBTOOL add_hash_footer --partition_name boot --partition_size $((64 * 1024 * 1024)) --image boot.img --algorithm SHA256_RSA2048 --key $BOOT_SIGN_KEY_PATH
-          cp ./boot.img ../${{ inputs.android_version }}-${{ inputs.kernel_version }}.${NAME_SUBLEVEL}-${{ inputs.os_patch_level }}-boot.img
-
-          $MKBOOTIMG --header_version 4 --kernel Image.gz --output boot-gz.img --ramdisk out/ramdisk --os_version 12.0.0 --os_patch_level "${{ inputs.os_patch_level }}"
-          $AVBTOOL add_hash_footer --partition_name boot --partition_size $((64 * 1024 * 1024)) --image boot-gz.img --algorithm SHA256_RSA2048 --key $BOOT_SIGN_KEY_PATH
-          cp ./boot-gz.img ../${{ inputs.android_version }}-${{ inputs.kernel_version }}.${NAME_SUBLEVEL}-${{ inputs.os_patch_level }}-boot-gz.img
-
-          $MKBOOTIMG --header_version 4 --kernel Image.lz4 --output boot-lz4.img --ramdisk out/ramdisk --os_version 12.0.0 --os_patch_level "${{ inputs.os_patch_level }}"
-          $AVBTOOL add_hash_footer --partition_name boot --partition_size $((64 * 1024 * 1024)) --image boot-lz4.img --algorithm SHA256_RSA2048 --key $BOOT_SIGN_KEY_PATH
-          cp ./boot-lz4.img ../${{ inputs.android_version }}-${{ inputs.kernel_version }}.${NAME_SUBLEVEL}-${{ inputs.os_patch_level }}-boot-lz4.img
-
-      - name: 构建 Boot 镜像 (Android 13+)
-        if: inputs.android_version == 'android13' || inputs.android_version == 'android14' || inputs.android_version == 'android15'
-        working-directory: bootimgs
-        run: |
-          gzip -n -k -f -9 ./Image > ./Image.gz
-
-          $MKBOOTIMG --header_version 4 --kernel Image --output boot.img
-          $AVBTOOL add_hash_footer --partition_name boot --partition_size $((64 * 1024 * 1024)) --image boot.img --algorithm SHA256_RSA2048 --key $BOOT_SIGN_KEY_PATH
-          cp ./boot.img ../${{ inputs.android_version }}-${{ inputs.kernel_version }}.${NAME_SUBLEVEL}-${{ inputs.os_patch_level }}-boot.img
-
-          $MKBOOTIMG --header_version 4 --kernel Image.gz --output boot-gz.img
-          $AVBTOOL add_hash_footer --partition_name boot --partition_size $((64 * 1024 * 1024)) --image boot-gz.img --algorithm SHA256_RSA2048 --key $BOOT_SIGN_KEY_PATH
-          cp ./boot-gz.img ../${{ inputs.android_version }}-${{ inputs.kernel_version }}.${NAME_SUBLEVEL}-${{ inputs.os_patch_level }}-boot-gz.img
-
-          $MKBOOTIMG --header_version 4 --kernel Image.lz4 --output boot-lz4.img
-          $AVBTOOL add_hash_footer --partition_name boot --partition_size $((64 * 1024 * 1024)) --image boot-lz4.img --algorithm SHA256_RSA2048 --key $BOOT_SIGN_KEY_PATH
-          cp ./boot-lz4.img ../${{ inputs.android_version }}-${{ inputs.kernel_version }}.${NAME_SUBLEVEL}-${{ inputs.os_patch_level }}-boot-lz4.img
+      - name: 制作并签名 Boot 镜像
+        if: inputs.artifact_upload_mode == '上传全部'
+        env:
+          ANDROID_VERSION: ${{ inputs.android_version }}
+          OS_PATCH_LEVEL: ${{ inputs.os_patch_level }}
+          REVISION: ${{ inputs.revision }}
+          BOOT_PREFIX: ${{ inputs.android_version }}-${{ inputs.kernel_version }}.${{ env.NAME_SUBLEVEL }}-${{ inputs.os_patch_level }}
+          REPACK_LZ4: ${{ env.PATCH_KPM == 'true' || (inputs.use_zram && (inputs.kernel_version == '6.1' || inputs.kernel_version == '6.6')) }}
+        run: bash scripts/build_boot_images.sh
 
       - name: 收集补丁冲突文件
         if: always()
@@ -1873,10 +1557,11 @@ jobs:
           REJECTS_DIR="$GITHUB_WORKSPACE/patch-rejects"
           mkdir -p "$REJECTS_DIR"
 
-          mapfile -t REJS < <(find "$KERNEL_ROOT" -type f -name '*.rej')
+          [[ -d "${KERNEL_ROOT:-}" ]] || exit 0
+          mapfile -d '' -t REJS < <(find "$KERNEL_ROOT" -type d \( -name .git -o -name .repo \) -prune -o -type f -name '*.rej' -print0)
           REJ_COUNT=${#REJS[@]}
           echo "发现 $REJ_COUNT 个 .rej 文件"
-          echo "REJ_COUNT=$REJ_COUNT" >> $GITHUB_ENV
+          echo "REJ_COUNT=$REJ_COUNT" >> "$GITHUB_ENV"
 
           if [ "$REJ_COUNT" -gt 0 ]; then
             for REJ in "${REJS[@]}"; do
@@ -1898,9 +1583,8 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: ${{ env.AK3_NAME }}-AnyKernel3
-          path: "AnyKernel3-package/*"
+          path: "AnyKernel3/*"
           if-no-files-found: error
-          compression-level: 9
 
       - name: 上传全部构建产物
         if: inputs.artifact_upload_mode == '上传全部'
@@ -1910,7 +1594,8 @@ jobs:
           path: |
             *AnyKernel3.zip
             *.img
-          compression-level: 9
+          if-no-files-found: error
+          compression-level: 1
 
       - name: 上传补丁冲突文件
         if: always() && env.REJ_COUNT > 0

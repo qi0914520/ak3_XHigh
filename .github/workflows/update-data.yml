@@ -8,7 +8,9 @@ on:
     branches: [main]
     paths:
       - 'data/**'
-      - 'scripts/**'
+      - 'scripts/gki_fetch.py'
+      - 'scripts/update_data.py'
+      - 'scripts/update_workflow_choices.py'
 
 permissions:
   contents: write

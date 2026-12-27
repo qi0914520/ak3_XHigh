@@ -163,14 +163,17 @@ jobs:
     steps:
       - name: 检出脚本仓库
         uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            .github/scripts
+            scripts
 
-      - name: 安装依赖
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y git curl jq unzip
+      - name: 补齐管理器依赖
+        run: bash scripts/install_build_deps.sh git curl jq unzip
 
       # KernelSU 仓库缓存：镜像较慢，命中后只做增量 fetch；版本仍按最新 origin/main 计算。
       - name: 恢复 KernelSU 仓库缓存
+        id: manager-repo
         if: inputs.kernelsu_variant == 'SukiSU-Nova'
         uses: actions/cache/restore@v5
         with:
@@ -181,55 +184,37 @@ jobs:
 
       - name: 获取 KSU 版本
         id: get_version
+        env:
+          VARIANT: ${{ inputs.kernelsu_variant }}
         run: |
+          case "$VARIANT" in
+            SukiSU-Nova) repo=https://git.nya.shirkneko.top:20003/shirkneko/SukiSU.git ;;
+            KernelSU) repo=https://github.com/tiann/KernelSU.git ;;
+            KernelSU-Next) repo=https://github.com/KernelSU-Next/KernelSU-Next.git ;;
+            BakaSU) repo=https://github.com/Baka-SU/BakaSU.git ;;
+            FinaSU) repo=https://github.com/LyraVoid/FinaSU.git ;;
+            *) echo "::error::未知变体 $VARIANT"; exit 1 ;;
+          esac
 
-          if [ "${{ inputs.kernelsu_variant }}" == "SukiSU-Nova" ]; then
-            echo "This is the SukiSU-Nova variant"
-            # 上游整包约 78MB（大头是管理器资源和历史 blob），完整克隆要三四分钟；
-            # 只取提交与树对象（--filter=blob:none，约 7MB）。镜像慢，优先复用上一轮
-            # 的仓库缓存（restore 在上一步），只做增量 fetch；版本按 origin/main 计。
-            if [ -d KernelSU/.git ]; then
-              echo "命中 KernelSU 仓库缓存，增量抓取最新提交"
-              git -C KernelSU remote set-url origin https://git.nya.shirkneko.top:20003/shirkneko/SukiSU.git
-              git -C KernelSU fetch -q --prune --force origin '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*'
-            else
-              git clone --filter=blob:none --no-checkout https://git.nya.shirkneko.top:20003/shirkneko/SukiSU.git KernelSU
-            fi
-          elif [ "${{ inputs.kernelsu_variant }}" == "KernelSU" ]; then
-            git clone --filter=blob:none --no-checkout https://github.com/tiann/KernelSU.git KernelSU
-          elif [ "${{ inputs.kernelsu_variant }}" == "KernelSU-Next" ]; then
-            git clone --filter=blob:none --no-checkout https://github.com/KernelSU-Next/KernelSU-Next.git KernelSU
-          elif [ "${{ inputs.kernelsu_variant }}" == "BakaSU" ]; then
-            echo "This is the BakaSU variant"
-            git clone https://github.com/Baka-SU/BakaSU.git KernelSU
-          elif [ "${{ inputs.kernelsu_variant }}" == "FinaSU" ]; then
-            echo "This is the FinaSU variant"
-            git clone https://github.com/LyraVoid/FinaSU.git KernelSU
+          # 版本号依赖完整提交历史和标签，管理器作业无需检出源码。
+          if [[ $VARIANT == SukiSU-Nova && -d KernelSU/.git ]]; then
+            git -C KernelSU remote set-url origin "$repo"
+            git -C KernelSU fetch -q --prune --force origin '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*'
           else
-            echo "Unknown variant"
-            exit 1
+            git clone --filter=blob:none --no-checkout "$repo" KernelSU
           fi
-
-          cd KernelSU
-
-          # 计算KSU版本号（SukiSU-Nova 用缓存仓库时 HEAD 可能是旧的，按 origin/main 计）
-          if [ "${{ inputs.kernelsu_variant }}" == "SukiSU-Nova" ]; then
-            KSU_GIT_VERSION=$(git rev-list --count origin/main)
+          if [[ $VARIANT == SukiSU-Nova ]]; then
+            KSU_VERSION=$(bash .github/scripts/ksu-version.sh KernelSU origin/main)
+            main=$(git -C KernelSU rev-parse origin/main)
+            echo "cache-key=ksu-mgr-$main" >> "$GITHUB_OUTPUT"
           else
-            KSU_GIT_VERSION=$(git rev-list --count HEAD)
+            count=$(git -C KernelSU rev-list --count HEAD)
+            base=30000
+            if [[ $VARIANT == BakaSU ]]; then base=30700; fi
+            KSU_VERSION=$((base + count))
           fi
-
-          if [ "${{ inputs.kernelsu_variant }}" == "SukiSU-Nova" ]; then
-            # 版本公式随上游发布调整（VERSION_BASE/OFFSET 与加减号都会变），按源码求值
-            KSU_VERSION=$(bash "$GITHUB_WORKSPACE/.github/scripts/ksu-version.sh" . origin/main)
-          elif [ "${{ inputs.kernelsu_variant }}" == "BakaSU" ]; then
-            KSU_VERSION=$((30700 + KSU_GIT_VERSION))
-          else
-            KSU_VERSION=$((30000 + KSU_GIT_VERSION))
-          fi
-          echo $KSU_VERSION
-          echo "KSU_VERSION=$KSU_VERSION" >> $GITHUB_ENV
-
+          echo "KSU 版本号 $KSU_VERSION"
+          echo "KSU_VERSION=$KSU_VERSION" >> "$GITHUB_ENV"
           echo "kversion=$KSU_VERSION" >> "$GITHUB_OUTPUT"
 
       # ==================== 构建通道 ====================
@@ -260,7 +245,6 @@ jobs:
           {
             echo "CHANNEL_KIND=$CHANNEL_KIND"
             echo "PIN_MODE=$PIN_MODE"
-            echo "MANAGER_REPO=$REPO"
             echo "MANAGER_SOURCE=ci"
           } >> "$GITHUB_ENV"
 
@@ -312,7 +296,7 @@ jobs:
               | map(select(.prerelease | not))
               | .[0] as $p
               | if $p then
-                  [ $p.tag_name, ( $p.prerelease | tostring ), $p._apks[0].name, $p._apks[0].browser_download_url ] | @tsv
+                  [ $p.tag_name, $p._apks[0].name, $p._apks[0].browser_download_url ] | @tsv
                 else empty end
             ')
           fi
@@ -322,16 +306,14 @@ jobs:
             exit 0
           fi
 
-          IFS=$'\t' read -r REL_TAG REL_PRE REL_APK_NAME REL_APK_URL <<< "$PICK"
+          IFS=$'\t' read -r REL_TAG REL_APK_NAME REL_APK_URL <<< "$PICK"
 
           # 解析 Release 标签对应的提交（优先本地克隆，回退远端查询）
           REL_COMMIT=$(git -C KernelSU rev-parse --verify --quiet "refs/tags/${REL_TAG}^{commit}" || true)
           if [ -z "$REL_COMMIT" ]; then
-            # annotated tag 需解引用，否则拿到的是标签对象而非提交
-            REL_COMMIT=$(git ls-remote "$GIT_URL" "refs/tags/${REL_TAG}^{}" 2>/dev/null | awk '{print $1}')
-          fi
-          if [ -z "$REL_COMMIT" ]; then
-            REL_COMMIT=$(git ls-remote "$GIT_URL" "refs/tags/${REL_TAG}" 2>/dev/null | awk '{print $1}')
+            # 同一次查询兼容普通标签和带注释的标签，优先使用解引用后的提交。
+            REL_COMMIT=$(git ls-remote "$GIT_URL" "refs/tags/$REL_TAG" "refs/tags/$REL_TAG^{}" 2>/dev/null |
+              awk 'index($2, "^{}") {peeled=$1; next} {tag=$1} END {print (peeled ? peeled : tag)}')
           fi
           if [ -z "$REL_COMMIT" ]; then
             echo "::warning::无法解析 Release $REL_TAG 对应的提交"
@@ -358,12 +340,12 @@ jobs:
         run: |
           bash "$GITHUB_WORKSPACE/.github/scripts/get-ksu-manager.sh"
 
-      - name: 保存 KernelSU 仓库缓存
-        if: inputs.kernelsu_variant == 'SukiSU-Nova'
+      - name: 保存已更新的 KernelSU 仓库缓存
+        if: steps.get_version.outputs.cache-key != '' && steps.get_version.outputs.cache-key != steps.manager-repo.outputs.cache-matched-key
         uses: actions/cache/save@v5
         with:
           path: KernelSU
-          key: ksu-mgr-${{ github.run_id }}-${{ github.run_attempt }}
+          key: ${{ steps.get_version.outputs.cache-key }}
 
       - name: 获取 SUSFS 版本
         id: get_susfs_version
@@ -410,7 +392,7 @@ jobs:
             echo "下载 SUSFS 模块失败: $ASSET_URL"
             exit 1
           fi
-          echo "SUSFS_NAME=$TAG_NAME" >> $GITHUB_ENV
+          echo "SUSFS_NAME=$TAG_NAME" >> "$GITHUB_ENV"
 
           # Release 资产本身即完整模块 zip，校验完整性后直接放入模块目录
           if ! unzip -t "$NAME" >/dev/null 2>&1; then
@@ -559,6 +541,7 @@ jobs:
           name: ${{ inputs.kernelsu_variant }}-Manager(${{ env.MANAGER_VERSION }})
           path: |
             manager-artifacts/**/*.apk
+          compression-level: 0
 
       - name: 上传SUSFS模块
         if: steps.add_SUSFS.outcome == 'success'
@@ -566,3 +549,4 @@ jobs:
         with:
           name: susfs-${{ env.SUSFS_NAME }}
           path: ./susfs-module/*
+          compression-level: 0
