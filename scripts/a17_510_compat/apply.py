@@ -16,10 +16,14 @@ trees and asserting every required symbol/hook is present afterward:
 2. Targeted sys_newuname release override ("5.15.205") for Android 17 BPF and
    uprobestats loaders (bpfloader, netbpfload, netd, uprobestats*,
    UprobeStatsBpf*) to pass Android 17 26Q4+ >= 5.15 kernel version gates.
-3. KMI-safe BPF netns cookie helpers:
+3. KMI-safe BPF Android 17 / 5.15 backports:
      - bpf_get_netns_cookie in BPF_PROG_TYPE_CGROUP_SOCKOPT (kernel/bpf/cgroup.c)
      - bpf_get_netns_cookie in BPF_PROG_TYPE_SOCK_OPS & SK_MSG (net/core/filter.c)
      - SO_NETNS_COOKIE getsockopt on older <= 5.10.160 trees (net/core/sock.c)
+     - BPF_CGROUP_INET{4,6}_BIND return range [0, 3] & CAP_NET_BIND_SERVICE bypass
+       (upstream 4ac06a1e013c: "bpf: Allow rewriting to ports under
+       ip_unprivileged_port_start"), keeping __cgroup_bpf_run_filter_sock_addr
+       EXPORT_SYMBOL signature intact for GKI KMI compatibility.
 4. Tracing trace_marker{,_raw} stream_open() backport (AOSP #4515052):
    Prevents Native Zygote FD-offset audit failures on Android 17 Nov+ patches.
 5. SELinux AOSP android12-5.10 backports:
@@ -774,6 +778,331 @@ def patch_bpf_netns_cookie(root: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# 3d. BPF_CGROUP_INET{4,6}_BIND return [0, 3] + CAP_NET_BIND_SERVICE bypass
+#     (upstream 4ac06a1e013c, KMI-safe: keeps __cgroup_bpf_run_filter_sock_addr
+#      EXPORT_SYMBOL 4-arg signature intact)
+# ---------------------------------------------------------------------------
+
+def patch_bpf_bind_unpriv_port(root: Path) -> None:
+    # 1. include/linux/bpf.h: BPF_RET_BIND_NO_CAP_NET_BIND_SERVICE + BPF_PROG_RUN_ARRAY_FLAGS
+    bpfh = root / "include/linux/bpf.h"
+    text = read_text(bpfh)
+    if "BPF_RET_BIND_NO_CAP_NET_BIND_SERVICE" not in text:
+        anchor = "#define __BPF_PROG_RUN_ARRAY(array, ctx, func, check_non_null, set_cg_storage) \\"
+        addition = (
+            "/* BPF program asks to bypass CAP_NET_BIND_SERVICE in bind. */\n"
+            "#define BPF_RET_BIND_NO_CAP_NET_BIND_SERVICE\t\t\t(1 << 0)\n"
+            "\n"
+            "#define BPF_PROG_RUN_ARRAY_FLAGS(array, ctx, func, ret_flags)\t\t\\\n"
+            "\t({\t\t\t\t\t\t\t\t\\\n"
+            "\t\tstruct bpf_prog_array_item *_item;\t\t\t\\\n"
+            "\t\tstruct bpf_prog *_prog;\t\t\t\t\t\\\n"
+            "\t\tstruct bpf_prog_array *_array;\t\t\t\t\\\n"
+            "\t\tu32 _ret = 1;\t\t\t\t\t\t\\\n"
+            "\t\tu32 func_ret;\t\t\t\t\t\t\\\n"
+            "\t\tmigrate_disable();\t\t\t\t\t\\\n"
+            "\t\trcu_read_lock();\t\t\t\t\t\\\n"
+            "\t\t_array = rcu_dereference(array);\t\t\t\\\n"
+            "\t\t_item = &_array->items[0];\t\t\t\t\\\n"
+            "\t\twhile ((_prog = READ_ONCE(_item->prog))) {\t\t\\\n"
+            "\t\t\tif (unlikely(bpf_cgroup_storage_set(_item->cgroup_storage)))\t\\\n"
+            "\t\t\t\tbreak;\t\t\t\t\t\\\n"
+            "\t\t\tfunc_ret = func(_prog, ctx);\t\t\t\\\n"
+            "\t\t\t_ret &= (func_ret & 1);\t\t\t\t\\\n"
+            "\t\t\t*(ret_flags) |= (func_ret >> 1);\t\t\\\n"
+            "\t\t\tbpf_cgroup_storage_unset();\t\t\t\\\n"
+            "\t\t\t_item++;\t\t\t\t\t\\\n"
+            "\t\t}\t\t\t\t\t\t\t\\\n"
+            "\t\trcu_read_unlock();\t\t\t\t\t\\\n"
+            "\t\tmigrate_enable();\t\t\t\t\t\\\n"
+            "\t\t_ret;\t\t\t\t\t\t\t\\\n"
+            "\t })\n\n"
+        )
+        text = replace_once(text, anchor, addition + anchor, "include/linux/bpf.h:BPF_PROG_RUN_ARRAY_FLAGS")
+        write_text(bpfh, text)
+        print("[a17-5.10] include/linux/bpf.h: 已添加 BPF_PROG_RUN_ARRAY_FLAGS 与 BPF_RET_BIND_NO_CAP_NET_BIND_SERVICE")
+    else:
+        print("[a17-5.10] include/linux/bpf.h: BPF_RET_BIND_NO_CAP_NET_BIND_SERVICE 已存在，跳过")
+
+    # 2. include/net/inet_common.h: BIND_NO_CAP_NET_BIND_SERVICE
+    ineth = root / "include/net/inet_common.h"
+    text = read_text(ineth)
+    if "BIND_NO_CAP_NET_BIND_SERVICE" not in text:
+        anchor = "/* Called from BPF program. */\n#define BIND_FROM_BPF\t\t\t(1 << 2)\n"
+        replacement = (
+            anchor
+            + "/* Skip CAP_NET_BIND_SERVICE check. */\n"
+            + "#define BIND_NO_CAP_NET_BIND_SERVICE\t(1 << 3)\n"
+        )
+        text = replace_once(text, anchor, replacement, "include/net/inet_common.h:BIND_NO_CAP_NET_BIND_SERVICE")
+        write_text(ineth, text)
+        print("[a17-5.10] include/net/inet_common.h: 已添加 BIND_NO_CAP_NET_BIND_SERVICE")
+    else:
+        print("[a17-5.10] include/net/inet_common.h: BIND_NO_CAP_NET_BIND_SERVICE 已存在，跳过")
+
+    # 3. include/linux/bpf-cgroup.h: KMI-safe __cgroup_bpf_run_filter_sock_addr_flags + BPF_CGROUP_RUN_PROG_INET_BIND
+    bcgh = root / "include/linux/bpf-cgroup.h"
+    text = read_text(bcgh)
+    if "BPF_CGROUP_RUN_PROG_INET_BIND(" not in text:
+        decl_anchor = (
+            "int __cgroup_bpf_run_filter_sock_addr(struct sock *sk,\n"
+            "\t\t\t\t      struct sockaddr *uaddr,\n"
+            "\t\t\t\t      enum bpf_attach_type type,\n"
+            "\t\t\t\t      void *t_ctx);"
+        )
+        decl_repl = (
+            decl_anchor
+            + "\n\nint __cgroup_bpf_run_filter_sock_addr_flags(struct sock *sk,\n"
+            "\t\t\t\t\t    struct sockaddr *uaddr,\n"
+            "\t\t\t\t\t    enum bpf_attach_type type,\n"
+            "\t\t\t\t\t    void *t_ctx,\n"
+            "\t\t\t\t\t    u32 *flags);"
+        )
+        text = replace_once(text, decl_anchor, decl_repl, "include/linux/bpf-cgroup.h:decl_flags")
+
+        macro_anchor = (
+            "#define BPF_CGROUP_RUN_PROG_INET6_BIND(sk, uaddr)\t\t\t       \\\n"
+            "\tBPF_CGROUP_RUN_SA_PROG(sk, uaddr, BPF_CGROUP_INET6_BIND)"
+        )
+        macro_repl = (
+            macro_anchor
+            + "\n\n#define BPF_CGROUP_RUN_PROG_INET_BIND(sk, uaddr, type, bind_flags)\t       \\\n"
+            "({\t\t\t\t\t\t\t\t\t       \\\n"
+            "\tu32 __flags = 0;\t\t\t\t\t\t       \\\n"
+            "\tint __ret = 0;\t\t\t\t\t\t\t       \\\n"
+            "\tif (cgroup_bpf_enabled) {\t\t\t\t\t       \\\n"
+            "\t\t__ret = __cgroup_bpf_run_filter_sock_addr_flags(sk, uaddr,     \\\n"
+            "\t\t\t\t\t\t\t\ttype, NULL,    \\\n"
+            "\t\t\t\t\t\t\t\t&__flags);     \\\n"
+            "\t\tif (__flags & BPF_RET_BIND_NO_CAP_NET_BIND_SERVICE)\t       \\\n"
+            "\t\t\t*(bind_flags) |= BIND_NO_CAP_NET_BIND_SERVICE;\t       \\\n"
+            "\t}\t\t\t\t\t\t\t\t       \\\n"
+            "\t__ret;\t\t\t\t\t\t\t\t       \\\n"
+            "})"
+        )
+        text = replace_once(text, macro_anchor, macro_repl, "include/linux/bpf-cgroup.h:macro_inet_bind")
+
+        stub_anchor = "#define BPF_CGROUP_RUN_PROG_INET6_BIND(sk, uaddr) ({ 0; })"
+        stub_repl = (
+            stub_anchor
+            + "\n#define BPF_CGROUP_RUN_PROG_INET_BIND(sk, uaddr, type, flags) ({ 0; })"
+        )
+        text = replace_once(text, stub_anchor, stub_repl, "include/linux/bpf-cgroup.h:stub_inet_bind")
+        write_text(bcgh, text)
+        print("[a17-5.10] include/linux/bpf-cgroup.h: 已添加 KMI 兼容 BPF_CGROUP_RUN_PROG_INET_BIND")
+    else:
+        print("[a17-5.10] include/linux/bpf-cgroup.h: BPF_CGROUP_RUN_PROG_INET_BIND 已存在，跳过")
+
+    # 4. kernel/bpf/cgroup.c: __cgroup_bpf_run_filter_sock_addr_flags + keep EXPORT_SYMBOL wrapper
+    cg = root / "kernel/bpf/cgroup.c"
+    text = read_text(cg)
+    if "__cgroup_bpf_run_filter_sock_addr_flags(" not in text:
+        old_fn = (
+            "int __cgroup_bpf_run_filter_sock_addr(struct sock *sk,\n"
+            "\t\t\t\t      struct sockaddr *uaddr,\n"
+            "\t\t\t\t      enum bpf_attach_type type,\n"
+            "\t\t\t\t      void *t_ctx)\n"
+            "{\n"
+            "\tstruct bpf_sock_addr_kern ctx = {\n"
+            "\t\t.sk = sk,\n"
+            "\t\t.uaddr = uaddr,\n"
+            "\t\t.t_ctx = t_ctx,\n"
+            "\t};\n"
+            "\tstruct sockaddr_storage unspec;\n"
+            "\tstruct cgroup *cgrp;\n"
+            "\tint ret;\n"
+            "\n"
+            "\t/* Check socket family since not all sockets represent network\n"
+            "\t * endpoint (e.g. AF_UNIX).\n"
+            "\t */\n"
+            "\tif (sk->sk_family != AF_INET && sk->sk_family != AF_INET6)\n"
+            "\t\treturn 0;\n"
+            "\n"
+            "\tif (!ctx.uaddr) {\n"
+            "\t\tmemset(&unspec, 0, sizeof(unspec));\n"
+            "\t\tctx.uaddr = (struct sockaddr *)&unspec;\n"
+            "\t}\n"
+            "\n"
+            "\tcgrp = sock_cgroup_ptr(&sk->sk_cgrp_data);\n"
+            "\tret = BPF_PROG_RUN_ARRAY(cgrp->bpf.effective[type], &ctx, BPF_PROG_RUN);\n"
+            "\n"
+            "\treturn ret == 1 ? 0 : -EPERM;\n"
+            "}\n"
+            "EXPORT_SYMBOL(__cgroup_bpf_run_filter_sock_addr);"
+        )
+        new_fn = (
+            "int __cgroup_bpf_run_filter_sock_addr_flags(struct sock *sk,\n"
+            "\t\t\t\t\t    struct sockaddr *uaddr,\n"
+            "\t\t\t\t\t    enum bpf_attach_type type,\n"
+            "\t\t\t\t\t    void *t_ctx,\n"
+            "\t\t\t\t\t    u32 *flags)\n"
+            "{\n"
+            "\tstruct bpf_sock_addr_kern ctx = {\n"
+            "\t\t.sk = sk,\n"
+            "\t\t.uaddr = uaddr,\n"
+            "\t\t.t_ctx = t_ctx,\n"
+            "\t};\n"
+            "\tstruct sockaddr_storage unspec;\n"
+            "\tstruct cgroup *cgrp;\n"
+            "\tint ret;\n"
+            "\n"
+            "\t/* Check socket family since not all sockets represent network\n"
+            "\t * endpoint (e.g. AF_UNIX).\n"
+            "\t */\n"
+            "\tif (sk->sk_family != AF_INET && sk->sk_family != AF_INET6)\n"
+            "\t\treturn 0;\n"
+            "\n"
+            "\tif (!ctx.uaddr) {\n"
+            "\t\tmemset(&unspec, 0, sizeof(unspec));\n"
+            "\t\tctx.uaddr = (struct sockaddr *)&unspec;\n"
+            "\t}\n"
+            "\n"
+            "\tcgrp = sock_cgroup_ptr(&sk->sk_cgrp_data);\n"
+            "\tret = BPF_PROG_RUN_ARRAY_FLAGS(cgrp->bpf.effective[type], &ctx,\n"
+            "\t\t\t\t       BPF_PROG_RUN, flags);\n"
+            "\n"
+            "\treturn ret == 1 ? 0 : -EPERM;\n"
+            "}\n"
+            "\n"
+            "int __cgroup_bpf_run_filter_sock_addr(struct sock *sk,\n"
+            "\t\t\t\t      struct sockaddr *uaddr,\n"
+            "\t\t\t\t      enum bpf_attach_type type,\n"
+            "\t\t\t\t      void *t_ctx)\n"
+            "{\n"
+            "\tu32 unused_flags = 0;\n"
+            "\n"
+            "\treturn __cgroup_bpf_run_filter_sock_addr_flags(sk, uaddr, type, t_ctx,\n"
+            "\t\t\t\t\t\t       &unused_flags);\n"
+            "}\n"
+            "EXPORT_SYMBOL(__cgroup_bpf_run_filter_sock_addr);"
+        )
+        text = replace_once(text, old_fn, new_fn, "kernel/bpf/cgroup.c:sock_addr_flags")
+        write_text(cg, text)
+        print("[a17-5.10] kernel/bpf/cgroup.c: 已实现 __cgroup_bpf_run_filter_sock_addr_flags（保留原 EXPORT_SYMBOL 签名）")
+    else:
+        print("[a17-5.10] kernel/bpf/cgroup.c: __cgroup_bpf_run_filter_sock_addr_flags 已存在，跳过")
+
+    # 5. kernel/bpf/verifier.c: allow BPF_CGROUP_INET{4,6}_BIND return range [0, 3]
+    vf = root / "kernel/bpf/verifier.c"
+    text = read_text(vf)
+    if "env->prog->expected_attach_type == BPF_CGROUP_INET4_BIND" not in text:
+        anchor = (
+            "\t\t    env->prog->expected_attach_type == BPF_CGROUP_INET4_GETSOCKNAME ||\n"
+            "\t\t    env->prog->expected_attach_type == BPF_CGROUP_INET6_GETSOCKNAME)\n"
+            "\t\t\trange = tnum_range(1, 1);\n"
+            "\t\tbreak;"
+        )
+        replacement = (
+            "\t\t    env->prog->expected_attach_type == BPF_CGROUP_INET4_GETSOCKNAME ||\n"
+            "\t\t    env->prog->expected_attach_type == BPF_CGROUP_INET6_GETSOCKNAME)\n"
+            "\t\t\trange = tnum_range(1, 1);\n"
+            "\t\tif (env->prog->expected_attach_type == BPF_CGROUP_INET4_BIND ||\n"
+            "\t\t    env->prog->expected_attach_type == BPF_CGROUP_INET6_BIND)\n"
+            "\t\t\trange = tnum_range(0, 3);\n"
+            "\t\tbreak;"
+        )
+        text = replace_once(text, anchor, replacement, "kernel/bpf/verifier.c:check_return_code_bind")
+        write_text(vf, text)
+        print("[a17-5.10] kernel/bpf/verifier.c: 已放行 BPF_CGROUP_INET{4,6}_BIND 返回值 [0, 3]")
+    else:
+        print("[a17-5.10] kernel/bpf/verifier.c: BPF_CGROUP_INET{4,6}_BIND [0, 3] 已存在，跳过")
+
+    # 6. net/ipv4/af_inet.c: pass &flags through BPF_CGROUP_RUN_PROG_INET_BIND & honor BIND_NO_CAP_NET_BIND_SERVICE
+    af4 = root / "net/ipv4/af_inet.c"
+    text = read_text(af4)
+    if "BIND_NO_CAP_NET_BIND_SERVICE" not in text:
+        text = replace_once(
+            text,
+            "int inet_bind(struct socket *sock, struct sockaddr *uaddr, int addr_len)\n"
+            "{\n"
+            "\tstruct sock *sk = sock->sk;\n",
+            "int inet_bind(struct socket *sock, struct sockaddr *uaddr, int addr_len)\n"
+            "{\n"
+            "\tstruct sock *sk = sock->sk;\n"
+            "\tu32 flags = BIND_WITH_LOCK;\n",
+            "net/ipv4/af_inet.c:inet_bind_flags",
+        )
+        text = replace_once(
+            text,
+            "\terr = BPF_CGROUP_RUN_PROG_INET4_BIND(sk, uaddr);\n"
+            "\tif (err)\n"
+            "\t\treturn err;\n"
+            "\n"
+            "\treturn __inet_bind(sk, uaddr, addr_len, BIND_WITH_LOCK);",
+            "\terr = BPF_CGROUP_RUN_PROG_INET_BIND(sk, uaddr,\n"
+            "\t\t\t\t\t    BPF_CGROUP_INET4_BIND, &flags);\n"
+            "\tif (err)\n"
+            "\t\treturn err;\n"
+            "\n"
+            "\treturn __inet_bind(sk, uaddr, addr_len, flags);",
+            "net/ipv4/af_inet.c:inet_bind_call",
+        )
+        text = replace_once(
+            text,
+            "\terr = -EACCES;\n"
+            "\tif (snum && inet_port_requires_bind_service(net, snum) &&\n"
+            "\t    !ns_capable(net->user_ns, CAP_NET_BIND_SERVICE))\n"
+            "\t\tgoto out;",
+            "\terr = -EACCES;\n"
+            "\tif (!(flags & BIND_NO_CAP_NET_BIND_SERVICE) &&\n"
+            "\t    snum && inet_port_requires_bind_service(net, snum) &&\n"
+            "\t    !ns_capable(net->user_ns, CAP_NET_BIND_SERVICE))\n"
+            "\t\tgoto out;",
+            "net/ipv4/af_inet.c:cap_net_bind",
+        )
+        write_text(af4, text)
+        print("[a17-5.10] net/ipv4/af_inet.c: 已支持 BIND_NO_CAP_NET_BIND_SERVICE")
+    else:
+        print("[a17-5.10] net/ipv4/af_inet.c: BIND_NO_CAP_NET_BIND_SERVICE 已存在，跳过")
+
+    # 7. net/ipv6/af_inet6.c: pass &flags through BPF_CGROUP_RUN_PROG_INET_BIND & honor BIND_NO_CAP_NET_BIND_SERVICE
+    af6 = root / "net/ipv6/af_inet6.c"
+    text = read_text(af6)
+    if "BIND_NO_CAP_NET_BIND_SERVICE" not in text:
+        text = replace_once(
+            text,
+            "\tif (snum && inet_port_requires_bind_service(net, snum) &&\n"
+            "\t    !ns_capable(net->user_ns, CAP_NET_BIND_SERVICE))\n"
+            "\t\treturn -EACCES;",
+            "\tif (!(flags & BIND_NO_CAP_NET_BIND_SERVICE) &&\n"
+            "\t    snum && inet_port_requires_bind_service(net, snum) &&\n"
+            "\t    !ns_capable(net->user_ns, CAP_NET_BIND_SERVICE))\n"
+            "\t\treturn -EACCES;",
+            "net/ipv6/af_inet6.c:cap_net_bind",
+        )
+        text = replace_once(
+            text,
+            "int inet6_bind(struct socket *sock, struct sockaddr *uaddr, int addr_len)\n"
+            "{\n"
+            "\tstruct sock *sk = sock->sk;\n",
+            "int inet6_bind(struct socket *sock, struct sockaddr *uaddr, int addr_len)\n"
+            "{\n"
+            "\tstruct sock *sk = sock->sk;\n"
+            "\tu32 flags = BIND_WITH_LOCK;\n",
+            "net/ipv6/af_inet6.c:inet6_bind_flags",
+        )
+        text = replace_once(
+            text,
+            "\terr = BPF_CGROUP_RUN_PROG_INET6_BIND(sk, uaddr);\n"
+            "\tif (err)\n"
+            "\t\treturn err;\n"
+            "\n"
+            "\treturn __inet6_bind(sk, uaddr, addr_len, BIND_WITH_LOCK);",
+            "\terr = BPF_CGROUP_RUN_PROG_INET_BIND(sk, uaddr,\n"
+            "\t\t\t\t\t    BPF_CGROUP_INET6_BIND, &flags);\n"
+            "\tif (err)\n"
+            "\t\treturn err;\n"
+            "\n"
+            "\treturn __inet6_bind(sk, uaddr, addr_len, flags);",
+            "net/ipv6/af_inet6.c:inet6_bind_call",
+        )
+        write_text(af6, text)
+        print("[a17-5.10] net/ipv6/af_inet6.c: 已支持 BIND_NO_CAP_NET_BIND_SERVICE")
+    else:
+        print("[a17-5.10] net/ipv6/af_inet6.c: BIND_NO_CAP_NET_BIND_SERVICE 已存在，跳过")
+
+
+# ---------------------------------------------------------------------------
 # 4. Tracing: Make trace_marker{,_raw} stream-like (AOSP #4515052)
 # ---------------------------------------------------------------------------
 
@@ -975,6 +1304,14 @@ def verify_all(root: Path) -> None:
         ("kernel/bpf/cgroup.c", "bpf_get_netns_cookie_sockopt_proto"),
         ("include/uapi/asm-generic/socket.h", "SO_NETNS_COOKIE"),
         ("net/core/sock.c", "case SO_NETNS_COOKIE:"),
+        ("include/linux/bpf.h", "BPF_RET_BIND_NO_CAP_NET_BIND_SERVICE"),
+        ("include/linux/bpf.h", "BPF_PROG_RUN_ARRAY_FLAGS("),
+        ("include/net/inet_common.h", "BIND_NO_CAP_NET_BIND_SERVICE"),
+        ("include/linux/bpf-cgroup.h", "BPF_CGROUP_RUN_PROG_INET_BIND("),
+        ("kernel/bpf/cgroup.c", "__cgroup_bpf_run_filter_sock_addr_flags("),
+        ("kernel/bpf/verifier.c", "env->prog->expected_attach_type == BPF_CGROUP_INET4_BIND"),
+        ("net/ipv4/af_inet.c", "BIND_NO_CAP_NET_BIND_SERVICE"),
+        ("net/ipv6/af_inet6.c", "BIND_NO_CAP_NET_BIND_SERVICE"),
         ("kernel/trace/trace.c", "tracing_mark_open"),
         ("security/selinux/ss/services.c", "unknown extended permission"),
         ("security/selinux/hooks.c", '"securityfs"'),
@@ -1017,6 +1354,7 @@ def main() -> int:
     patch_epoll_pwait2_wiring(root)
     patch_sys_newuname(root)
     patch_bpf_netns_cookie(root)
+    patch_bpf_bind_unpriv_port(root)
     patch_trace_marker(root)
     patch_selinux(root)
     verify_all(root)
