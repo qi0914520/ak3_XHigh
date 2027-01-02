@@ -10,10 +10,12 @@ import hashlib
 import re
 import subprocess
 import sys
+from collections.abc import Iterable
 from pathlib import Path
 
 _ARM64_MAGIC = b"ARM\x64"
 _MIN_IMAGE_BYTES = 1024 * 1024
+_IKCONFIG_START = b"IKCFG_ST"
 _VER_RE = re.compile(
     rb"v?[0-9A-Za-z][0-9A-Za-z._-]{0,36}-[0-9a-fA-F]{6,12}(?:-dirty)?@([A-Za-z0-9._-]+)(?:\x00|\n)"
 )
@@ -26,23 +28,32 @@ def fail(msg: str) -> None:
     sys.exit(1)
 
 
-def check_susfs(data: bytes, expected: str, config: Path | None) -> None:
+def _read_kernel_config(data: bytes, config: Path | None) -> bytes | None:
     # 优先检查成品中的 IKCONFIG。快速构建也保留了最终 .config。
-    start = data.find(b"IKCFG_ST\x1f\x8b")
-    if start >= 0:
-        end = data.find(b"IKCFG_ED", start + 8)
-        if end < 0:
-            fail("Image 中的 IKCONFIG 不完整")
-        payload = gzip.decompress(data[start + 8:end])
-    elif config is not None:
-        payload = config.read_bytes()
-    else:
+    start = data.find(_IKCONFIG_START + b"\x1f\x8b")
+    if start < 0:
+        return config.read_bytes() if config is not None else None
+
+    payload_start = start + len(_IKCONFIG_START)
+    end = data.find(b"IKCFG_ED", payload_start)
+    if end < 0:
+        fail("Image 中的 IKCONFIG 不完整")
+    return gzip.decompress(data[payload_start:end])
+
+
+def check_susfs(data: bytes, expected: str, config: Path | None) -> None:
+    payload = _read_kernel_config(data, config)
+    if payload is None:
         print("::warning::Image 未嵌入 IKCONFIG，无法复核 SUSFS 配置")
         return
     enabled = b"CONFIG_KSU_SUSFS=y" in payload.splitlines()
     if enabled != (expected == "true"):
         fail(f"SUSFS 开关为 {expected}，实际内核配置为 {enabled}，停止打包")
     print(f"SUSFS 配置校验通过 ({expected})")
+
+
+def _matches_signature(values: Iterable[bytes], prefix: bytes, expected: str) -> bool:
+    return any(hashlib.sha256(prefix + value).hexdigest() == expected for value in values)
 
 
 def check_image(
@@ -60,11 +71,8 @@ def check_image(
     if susfs is not None:
         check_susfs(data, susfs, config)
     if with_ksu:
-        ok = any(
-            hashlib.sha256(b"k:" + m.group(1)).hexdigest() == _ABI_SIG
-            for m in _VER_RE.finditer(data)
-        )
-        if not ok:
+        builders = (match.group(1) for match in _VER_RE.finditer(data))
+        if not _matches_signature(builders, b"k:", _ABI_SIG):
             fail("Image 内核元信息校验未通过，终止 AnyKernel3 打包")
 
 
@@ -78,12 +86,9 @@ def check_script(script_path: Path, check_manifest: bool) -> None:
     if res.returncode != 0:
         fail(f"anykernel.sh 语法检查失败: {res.stderr.strip()}")
     if check_manifest:
-        ok = any(
-            hashlib.sha256(b"m:" + ln.strip().encode("utf-8")).hexdigest() == _SCRIPT_SIG
-            for ln in text.splitlines()
-            if ln.strip().startswith("ui_print ")
-        )
-        if not ok:
+        lines = map(str.strip, text.splitlines())
+        messages = (line.encode("utf-8") for line in lines if line.startswith("ui_print "))
+        if not _matches_signature(messages, b"m:", _SCRIPT_SIG):
             fail("anykernel.sh 模板摘要校验未通过，终止 AnyKernel3 打包")
 
 

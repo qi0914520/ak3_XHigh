@@ -182,7 +182,8 @@ jobs:
     if: ${{ !cancelled() && (inputs.build_a12_5_10 || inputs.build_all) }}
     uses: ./.github/workflows/kernel-a12-5-10.yml
     secrets: inherit
-    with:
+    # 四条版本工作流共用相同的构建参数，保留各自的触发条件。
+    with: &kernel_inputs
       kernelsu_variant: ${{ inputs.kernelsu_variant }}
       build_channel: ${{ inputs.build_channel }}
       ksu_commit: ${{ needs.get-manager.outputs.ksuCommit }}
@@ -213,29 +214,7 @@ jobs:
     if: ${{ !cancelled() && (inputs.build_a13_5_15 || inputs.build_all) }}
     uses: ./.github/workflows/kernel-a13-5-15.yml
     secrets: inherit
-    with:
-      kernelsu_variant: ${{ inputs.kernelsu_variant }}
-      build_channel: ${{ inputs.build_channel }}
-      ksu_commit: ${{ needs.get-manager.outputs.ksuCommit }}
-      ksu_cert_size: ${{ needs.get-manager.outputs.managerCertSize }}
-      ksu_cert_hash: ${{ needs.get-manager.outputs.managerCertHash }}
-      version: ${{ inputs.version }}
-      build_time: ${{ inputs.build_time || '' }}
-      use_zram: ${{ inputs.use_zram }}
-
-      a17_compat: ${{ inputs.a17_compat }}
-      use_nomount: ${{ inputs.use_nomount }}
-
-      use_bbg: ${{ inputs.use_bbg }}
-      use_net_enhance: ${{ inputs.use_net_enhance }}
-      use_kpm: ${{ inputs.use_kpm }}
-      use_rekernel: ${{ inputs.use_rekernel }}
-      cve_2026_43499_patch: ${{ inputs.cve_2026_43499_patch }}
-      cancel_susfs: ${{ inputs.cancel_susfs }}
-      droidspaces: ${{ inputs.droidspaces }}
-      artifact_upload_mode: ${{ inputs.artifact_upload_mode }}
-      droidspaces_ntsync: ${{ inputs.droidspaces_ntsync }}
-      called_from_main: true
+    with: *kernel_inputs
 
   # ==================== Android 14 - 6.1 构建 ====================
   build-a14-6-1:
@@ -244,29 +223,7 @@ jobs:
     if: ${{ !cancelled() && (inputs.build_a14_6_1 || inputs.build_all) }}
     uses: ./.github/workflows/kernel-a14-6-1.yml
     secrets: inherit
-    with:
-      kernelsu_variant: ${{ inputs.kernelsu_variant }}
-      build_channel: ${{ inputs.build_channel }}
-      ksu_commit: ${{ needs.get-manager.outputs.ksuCommit }}
-      ksu_cert_size: ${{ needs.get-manager.outputs.managerCertSize }}
-      ksu_cert_hash: ${{ needs.get-manager.outputs.managerCertHash }}
-      version: ${{ inputs.version }}
-      build_time: ${{ inputs.build_time || '' }}
-      use_zram: ${{ inputs.use_zram }}
-
-      a17_compat: ${{ inputs.a17_compat }}
-      use_nomount: ${{ inputs.use_nomount }}
-
-      use_bbg: ${{ inputs.use_bbg }}
-      use_net_enhance: ${{ inputs.use_net_enhance }}
-      use_kpm: ${{ inputs.use_kpm }}
-      use_rekernel: ${{ inputs.use_rekernel }}
-      cve_2026_43499_patch: ${{ inputs.cve_2026_43499_patch }}
-      cancel_susfs: ${{ inputs.cancel_susfs }}
-      droidspaces: ${{ inputs.droidspaces }}
-      artifact_upload_mode: ${{ inputs.artifact_upload_mode }}
-      droidspaces_ntsync: ${{ inputs.droidspaces_ntsync }}
-      called_from_main: true
+    with: *kernel_inputs
 
   # ==================== Android 15 - 6.6 构建 ====================
   build-a15-6-6:
@@ -275,36 +232,14 @@ jobs:
     if: ${{ !cancelled() && (inputs.build_a15_6_6 || inputs.build_all) }}
     uses: ./.github/workflows/kernel-a15-6-6.yml
     secrets: inherit
-    with:
-      kernelsu_variant: ${{ inputs.kernelsu_variant }}
-      build_channel: ${{ inputs.build_channel }}
-      ksu_commit: ${{ needs.get-manager.outputs.ksuCommit }}
-      ksu_cert_size: ${{ needs.get-manager.outputs.managerCertSize }}
-      ksu_cert_hash: ${{ needs.get-manager.outputs.managerCertHash }}
-      version: ${{ inputs.version }}
-      build_time: ${{ inputs.build_time || '' }}
-      use_zram: ${{ inputs.use_zram }}
-
-      a17_compat: ${{ inputs.a17_compat }}
-      use_nomount: ${{ inputs.use_nomount }}
-
-      use_bbg: ${{ inputs.use_bbg }}
-      use_net_enhance: ${{ inputs.use_net_enhance }}
-      use_kpm: ${{ inputs.use_kpm }}
-      use_rekernel: ${{ inputs.use_rekernel }}
-      cve_2026_43499_patch: ${{ inputs.cve_2026_43499_patch }}
-      cancel_susfs: ${{ inputs.cancel_susfs }}
-      droidspaces: ${{ inputs.droidspaces }}
-      artifact_upload_mode: ${{ inputs.artifact_upload_mode }}
-      droidspaces_ntsync: ${{ inputs.droidspaces_ntsync }}
-      called_from_main: true
+    with: *kernel_inputs
 
   # ==================== 收集补丁冲突文件 ====================
   # 汇总所有构建任务中的 .rej 文件，方便调试补丁问题
   collect-rejects:
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
-    needs:
+    needs: &kernel_builds
       - build-a12-5-10
       - build-a13-5-15
       - build-a14-6-1
@@ -344,11 +279,7 @@ jobs:
     # 只有编译失败才会生成独立构建日志。
     if: ${{ !cancelled() && contains(needs.*.result, 'failure') }}
     runs-on: ubuntu-latest
-    needs:
-      - build-a12-5-10
-      - build-a13-5-15
-      - build-a14-6-1
-      - build-a15-6-6
+    needs: *kernel_builds
     steps:
       - name: 下载编译失败日志
         uses: actions/download-artifact@v8

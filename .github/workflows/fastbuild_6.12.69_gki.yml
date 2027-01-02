@@ -172,21 +172,9 @@ jobs:
           KSU_CERT_HASH: ${{ needs.get-ksu-manager.outputs.managerCertHash }}
 
       - name: 计算 AnyKernel3 命名版本
-        run: |
-          # 包名与管理器对齐：KSUVER 是「添加KernelSU」按管理器提交算出的版本，
-          # 取不到版本时退回 <变体>_kernel，避免名称出现空版本段
-          CONFIG="${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}.${SUB_VERSION%_gki}"
-          # 启用 NoMount 时，包名在内核版本后追加 NoMount 标记
-          if [[ "${{ inputs.use_nomount }}" == "true" ]]; then
-            CONFIG="${CONFIG}NoMount"
-          fi
-          if [[ -n "${KSUVER:-}" ]]; then
-            AK3_NAME="${KSU_TYPENAME}-${KSUVER}-${CONFIG}"
-          else
-            AK3_NAME="${KSU_TYPENAME}_kernel-${CONFIG}"
-          fi
-          echo "AK3_NAME=$AK3_NAME" >> "$GITHUB_ENV"
-          echo "AnyKernel3 命名: $AK3_NAME"
+        env:
+          USE_NOMOUNT: ${{ inputs.use_nomount }}
+        run: bash scripts/fastbuild/set_package_name.sh
 
       - name: 应用 SukiSU-Nova 内核兼容补丁
         if: inputs.ksu_type == 'sukisu-nova'
@@ -495,44 +483,18 @@ jobs:
         run: bash scripts/fastbuild/compile.sh
 
       - name: 克隆 AnyKernel3 并打包
-        run: |
-          cd kernel_workspace
-          git clone https://github.com/cctv18/AnyKernel3 --depth=1
-          rm -rf ./AnyKernel3/.git
-          cd AnyKernel3
-          sed -i "s/^kernel.string=.*/kernel.string=GKI Kernel ($KSU_TYPENAME${{ env.ENABLE_SUSFS == 'true' && ' + SUSFS' || '' }})/" anykernel.sh
-          bash "$GITHUB_WORKSPACE/scripts/ksu_post_setup.sh" --finalize anykernel.sh
-          cp ../common/out/arch/arm64/boot/Image ./Image
-          python3 "$GITHUB_WORKSPACE/scripts/ak3_pkg_check.py" ./Image ./anykernel.sh --check-manifest --with-ksu --susfs "$ENABLE_SUSFS" --config ../common/out/.config
-          if [[ "${{ github.event.inputs.lz4kd_enable }}" == "true" ]]; then
-            cp "$GITHUB_WORKSPACE/zram.zip" ./zram.zip
-          fi
-          AK3_ZIP="${AK3_NAME}-AnyKernel3.zip"
-
-          # 在创建压缩包时写入注释，避免 zip -z 再次重写整个文件。
-          TIME_NOW="${BUILD_TIME_LOG:-$(TZ='Asia/Shanghai' date +'%Y-%m-%d %H:%M:%S')}"
-          {
-            echo "Author: $GITHUB_ACTOR"
-            echo "Repo: $GITHUB_REPOSITORY"
-            echo "Branch: $GITHUB_REF_NAME"
-            echo "Run ID: $GITHUB_RUN_ID"
-            echo "Commit: $GITHUB_SHA"
-            echo "Time: $TIME_NOW"
-            echo "Kernel Ver: $AK3_VERSION"
-            echo "KSU Branch: ${KSU_TYPENAME}"
-            echo "KSU Ver: ${KSUVER}"
-            echo "susfs: ${{ env.ENABLE_SUSFS }}"
-            echo "KPM: ${{ inputs.kpm_enable && inputs.ksu_type == 'sukisu-nova' }}"
-            echo "LZ4: ${{ github.event.inputs.lz4_enable }}"
-            echo "LZ4KD: ${{ github.event.inputs.lz4kd_enable }}"
-            echo "IPset: ${{ github.event.inputs.better_net }}"
-            echo "BBR&Brutal: ${{ github.event.inputs.bbr_enable }}"
-            echo "Droidspaces: ${{ github.event.inputs.droidspaces_enable }}"
-            echo "ADIOS: ${{ github.event.inputs.adios_enable }}"
-            echo "Re-Kernel: ${{ github.event.inputs.rekernel_enable }}"
-            echo "BBG: ${{ github.event.inputs.baseband_guard }}"
-            echo "NoMount: ${{ github.event.inputs.use_nomount }}"
-          } | zip -qrz "../$AK3_ZIP" ./*
+        env:
+          ENABLE_KPM: ${{ inputs.kpm_enable && inputs.ksu_type == 'sukisu-nova' }}
+          BETTER_NET: ${{ github.event.inputs.better_net }}
+          BBR_ENABLE: ${{ github.event.inputs.bbr_enable }}
+          BASEBAND_GUARD: ${{ github.event.inputs.baseband_guard }}
+          USE_NOMOUNT: ${{ github.event.inputs.use_nomount }}
+          LZ4_ENABLE: ${{ github.event.inputs.lz4_enable }}
+          LZ4KD_ENABLE: ${{ github.event.inputs.lz4kd_enable }}
+          DROIDSPACES_ENABLE: ${{ github.event.inputs.droidspaces_enable }}
+          ADIOS_ENABLE: ${{ github.event.inputs.adios_enable }}
+          REKERNEL_ENABLE: ${{ github.event.inputs.rekernel_enable }}
+        run: bash scripts/fastbuild/package.sh
 
       - name: 上传 ZIP 工件
         uses: actions/upload-artifact@v7
